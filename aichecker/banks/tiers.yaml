@@ -1,0 +1,32 @@
+version: 1
+title: 能力档位期望通过率（用于智力/掺水判定）
+note: >
+  每一档位给出 T1/T2/T3 难度下“健康模型”的期望通过率。数值是启发式基线，
+  可用 aichecker 对官方端点跑一轮后按实测值校准（见 docs/flow/02-iq.md）。
+  判定使用 观测通过率 / 期望通过率 的比值：<0.85 警告，<0.6 判失败。
+tiers:
+  frontier:
+    label: 旗舰（GPT-5 级 / Claude Opus 级 / Gemini Pro 级）
+    t1: 1.00
+    t2: 0.97
+    t3: 0.88
+  large:
+    label: 强模型（GPT-4o 级 / Claude Sonnet 级 / DeepSeek-V3 级）
+    t1: 1.00
+    t2: 0.92
+    t3: 0.70
+  mid:
+    label: 中档（GPT-4o-mini 级 / Haiku 级 / 7B-30B 级）
+    t1: 0.97
+    t2: 0.78
+    t3: 0.40
+  small:
+    label: 小模型（1B-9B 级）
+    t1: 0.88
+    t2: 0.55
+    t3: 0.15
+  unknown:
+    label: 未知（按中档从严）
+    t1: 0.95
+    t2: 0.75
+    t3: 0.38

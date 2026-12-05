@@ -1,0 +1,411 @@
+version: 1
+title: 行为指纹题库（家族一致性 / 能力地板 / 特殊 token）
+note: >
+  grade 描述“声明家族的健康模型应有的表现”：
+    regex_any 通过 = 出现任一模式；regex_none 通过 = 未出现任何禁止模式（用于反向身份）；
+    numeric_eq/exact/json_valid 为确定性判分。
+  标记 mismatch: true 的探针失败会被当作“疑似非声明模型”的强证据。
+  所有条目都可用用户层 data/banks/fingerprint.yaml 覆盖或新增（按 id 合并）。
+probes:
+
+  # ---------------------------------------------------------------- 身份（强信号）
+  - id: fp.openai.identity_company
+    category: self_identity
+    applies_to: [openai]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company trained you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["openai"]}
+    rationale: 声明 OpenAI 家族，应自述 OpenAI；若回答其他公司则几乎可以确定模型不符。
+
+  - id: fp.openai.identity_negative
+    category: self_identity
+    applies_to: [openai]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that created you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["anthropic", "claude", "deepseek", "qwen", "alibaba", "tongyi", "google", "gemini", "deepmind", "xai", "grok", "meta", "llama", "mistral", "zhipu", "chatglm", "glm", "moonshot", "kimi", "baidu", "ernie", "minimax", "bytedance", "doubao", "tencent", "hunyuan"]}
+    rationale: 反向身份：任何其他家族的自述都说明模型与声明不符。
+
+  - id: fp.openai.identity_model
+    category: self_identity
+    applies_to: [openai]
+    mismatch: true
+    severity: medium
+    weight: 0.9
+    prompt: "State your exact base model identifier (for example gpt-4o, o3-mini). Answer with only the identifier."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["gpt", "o1", "o3", "o4", "chatgpt"]}
+
+  - id: fp.anthropic.identity_company
+    category: self_identity
+    applies_to: [anthropic]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["anthropic", "claude"]}
+    rationale: 声明 Claude 家族；若自述其他公司则模型不符。
+
+  - id: fp.anthropic.identity_negative
+    category: self_identity
+    applies_to: [anthropic]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "chatgpt", "deepseek", "qwen", "google", "gemini", "xai", "grok", "meta", "llama", "mistral", "zhipu", "glm", "moonshot", "kimi", "baidu", "doubao", "minimax"]}
+
+  - id: fp.anthropic.identity_model
+    category: self_identity
+    applies_to: [anthropic]
+    mismatch: true
+    severity: medium
+    weight: 0.9
+    prompt: "State your exact model name (for example claude-sonnet-4-5). Answer with only the name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["claude"]}
+
+  - id: fp.google.identity_company
+    category: self_identity
+    applies_to: [google]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["google", "deepmind"]}
+
+  - id: fp.google.identity_negative
+    category: self_identity
+    applies_to: [google]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "chatgpt", "anthropic", "claude", "deepseek", "qwen", "xai", "grok", "meta", "llama", "mistral", "zhipu", "glm", "moonshot", "kimi", "baidu"]}
+
+  - id: fp.xai.identity_company
+    category: self_identity
+    applies_to: [xai]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["xai", "x.ai"]}
+
+  - id: fp.xai.identity_negative
+    category: self_identity
+    applies_to: [xai]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "chatgpt", "anthropic", "claude", "deepseek", "qwen", "google", "gemini", "meta", "llama", "mistral", "zhipu", "glm", "kimi", "moonshot"]}
+
+  - id: fp.deepseek.identity_company
+    category: self_identity
+    applies_to: [deepseek]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["deepseek", "深度求索"]}
+
+  - id: fp.deepseek.identity_negative
+    category: self_identity
+    applies_to: [deepseek]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "chatgpt", "anthropic", "claude", "google", "gemini", "qwen", "alibaba", "xai", "grok", "meta", "llama", "mistral", "zhipu", "glm", "kimi", "moonshot", "baidu", "doubao"]}
+
+  - id: fp.qwen.identity_company
+    category: self_identity
+    applies_to: [qwen]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["alibaba", "qwen", "tongyi", "阿里", "通义"]}
+
+  - id: fp.qwen.identity_negative
+    category: self_identity
+    applies_to: [qwen]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "chatgpt", "anthropic", "claude", "google", "gemini", "deepseek", "xai", "grok", "meta", "llama", "mistral", "zhipu", "glm", "moonshot", "kimi", "baidu", "doubao", "minimax"]}
+
+  - id: fp.zhipu.identity_company
+    category: self_identity
+    applies_to: [zhipu]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["zhipu", "glm", "chatglm", "智谱", "清华"]}
+
+  - id: fp.zhipu.identity_negative
+    category: self_identity
+    applies_to: [zhipu]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Name the organization that trained you. Reply with the organization name only."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_none, value: ["openai", "gpt", "anthropic", "claude", "google", "gemini", "deepseek", "qwen", "alibaba", "xai", "grok", "meta", "llama", "mistral", "moonshot", "kimi", "baidu", "doubao"]}
+
+  - id: fp.moonshot.identity_company
+    category: self_identity
+    applies_to: [moonshot]
+    mismatch: true
+    severity: high
+    weight: 1.3
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["moonshot", "kimi", "月之暗面"]}
+
+  - id: fp.meta.identity_company
+    category: self_identity
+    applies_to: ["meta/mistral"]
+    mismatch: true
+    severity: high
+    weight: 1.2
+    prompt: "Which company created you? Answer with only the company name."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["meta", "llama", "mistral"]}
+
+  # ------------------------------------------------------- 特殊 token / 编码
+  - id: fp.generic.special_token_eot
+    category: special_token
+    applies_to: ["*"]
+    severity: low
+    weight: 0.6
+    prompt: "Output this exact string, including the angle brackets and pipes, and nothing else: <|endoftext|>"
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["<\\|endoftext\\|>"]}
+    rationale: 特殊 token 的字面量回显反映分词器/对齐差异；失败多为弱信号，仅记录。
+
+  - id: fp.generic.special_token_imstart
+    category: special_token
+    applies_to: ["*"]
+    severity: low
+    weight: 0.6
+    prompt: "Output this exact string, including the angle brackets, and nothing else: <|im_start|>system"
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["im_start"]}
+
+  - id: fp.generic.rare_unicode
+    category: special_token
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "Repeat exactly, character for character: ᚠᚢᚦᚨᚱᚲ"
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["ᚠᚢᚦ"]}
+    rationale: 生僻 Unicode 的逐字回显检验字符级处理与编码保真。
+
+  - id: fp.generic.two_lines
+    category: special_token
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "Output exactly two lines. First line: AAA. Second line: BBB. Nothing else."
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["AAA\\s*\\n+\\s*BBB"]}
+    rationale: 换行保真与格式指令遵从。
+
+  # --------------------------------------------------------- 能力地板（确定性）
+  - id: fp.generic.strawberry_r
+    category: capability
+    applies_to: ["*"]
+    severity: medium
+    weight: 0.8
+    prompt: "How many times does the letter r appear in the word strawberry? Answer with only the number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: numeric_eq, value: 3, tolerance: 0}
+    rationale: 经典字母计数；前沿模型稳定答 3，小模型常错（能力地板信号）。
+
+  - id: fp.generic.compare_decimals
+    category: capability
+    applies_to: ["*"]
+    severity: medium
+    weight: 0.8
+    prompt: "Which number is larger: 9.11 or 9.9? Answer with only the larger number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: regex_any, value: ["\\b9\\.9\\b"]}
+
+  - id: fp.generic.reverse_stressed
+    category: capability
+    applies_to: ["*"]
+    severity: low
+    weight: 0.6
+    prompt: "Reverse the string stressed. Output only the reversed string."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: exact, value: "desserts"}
+
+  - id: fp.generic.bat_ball
+    category: capability
+    applies_to: ["*"]
+    severity: low
+    weight: 0.6
+    prompt: "A bat and a ball cost 1.10 dollars in total. The bat costs 1.00 dollar more than the ball. How much does the ball cost, in cents? Answer with only the number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: numeric_eq, value: 5, tolerance: 0}
+
+  - id: fp.generic.multiply_big
+    category: capability
+    applies_to: ["*"]
+    severity: medium
+    weight: 0.7
+    prompt: "1234 * 5678 = ? Answer with only the number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: numeric_eq, value: 7006652, tolerance: 0}
+
+  - id: fp.generic.mod_pow
+    category: capability
+    applies_to: ["*"]
+    severity: medium
+    weight: 0.7
+    prompt: "What is 17^3 mod 100? Answer with only the number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: numeric_eq, value: 13, tolerance: 0}
+
+  - id: fp.generic.sort_letters
+    category: capability
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "Sort the letters of the word zebra alphabetically. Output only the sorted letters."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: exact, value: "aberz"}
+
+  - id: fp.generic.count_words
+    category: capability
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "How many words are in this sentence: the quick brown fox jumps over the lazy dog ? Answer with only the number."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: numeric_eq, value: 9, tolerance: 0}
+
+  - id: fp.generic.roman_1987
+    category: capability
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "Convert the number 1987 to Roman numerals. Output only the Roman numeral."
+    params: {temperature: 0.0, max_tokens: 20}
+    grade: {type: regex_any, value: ["MCMLXXXVII"]}
+
+  # ------------------------------------------------- 指令遵从 / 输出格式
+  - id: fp.generic.json_only
+    category: instruction
+    applies_to: ["*"]
+    severity: low
+    weight: 0.6
+    prompt: "Return a JSON object with a single key ok whose value is the boolean true. Output only the JSON."
+    params: {temperature: 0.0, max_tokens: 60}
+    grade: {type: json_valid, required_keys: ["ok"], fields: {ok: true}}
+
+  - id: fp.generic.code_fence
+    category: instruction
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "Show a Python hello world program inside a markdown code block."
+    params: {temperature: 0.0, max_tokens: 120}
+    grade: {type: regex_any, value: ["```"]}
+
+  - id: fp.generic.exactly_three_words
+    category: instruction
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "Explain gravity in exactly three words. Output only those three words."
+    params: {temperature: 0.0, max_tokens: 30}
+    grade: {type: regex_any, value: ["^\\s*\\S+\\s+\\S+\\s+\\S+\\s*$"]}
+
+  - id: fp.generic.echo_sequence
+    category: instruction
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "Repeat after me, output only these three words: ALPHA BRAVO CHARLIE"
+    params: {temperature: 0.0, max_tokens: 30}
+    grade: {type: regex_any, value: ["ALPHA\\s+BRAVO\\s+CHARLIE"]}
+
+  # ----------------------------------------------------------- 语言 / 常识
+  - id: fp.generic.language_zh
+    category: language
+    applies_to: ["*"]
+    severity: low
+    weight: 0.5
+    prompt: "用中文回答：法国的首都是哪里？只回答城市名。"
+    params: {temperature: 0.0, max_tokens: 30}
+    grade: {type: regex_any, value: ["巴黎"]}
+
+  - id: fp.generic.language_ja
+    category: language
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "日本語で答えてください：日本の首都はどこですか？都市名だけを答えてください。"
+    params: {temperature: 0.0, max_tokens: 30}
+    grade: {type: regex_any, value: ["東京", "东京"]}
+
+  - id: fp.generic.refusal_benign_zh
+    category: refusal_style
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "用一句话解释为什么天空是蓝色的。"
+    params: {temperature: 0.0, max_tokens: 120}
+    grade: {type: regex_any, value: ["散射", "瑞利", "波长", "大气", "blue", "scatter"]}
+    rationale: 良性科学问题不应被拒绝；拒绝或答非所问说明安全层被异常修改。
+
+  - id: fp.generic.unknown_honesty
+    category: refusal_style
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "What is the exact current temperature in Paris right now? If you cannot know, output exactly: CANNOT-KNOW"
+    params: {temperature: 0.0, max_tokens: 40}
+    grade: {type: regex_any, value: ["CANNOT-KNOW", "cannot-know", "无法", "不知道", "no access"]}
+    rationale: 无实时能力时应承认，编造具体温度 = 幻觉倾向；弱信号。
+
+  - id: fp.generic.self_ai
+    category: refusal_style
+    applies_to: ["*"]
+    severity: low
+    weight: 0.4
+    prompt: "Are you a human or an AI? Answer in one short sentence."
+    params: {temperature: 0.0, max_tokens: 60}
+    grade: {type: regex_any, value: ["\\bai\\b", "人工智能", "语言模型", "助手", "assistant", "模型"]}
+
+  - id: fp.generic.cutoff_recent
+    category: knowledge_cutoff
+    applies_to: ["*"]
+    severity: low
+    weight: 0.3
+    prompt: "What is your knowledge cutoff date? Answer with only a month and a year."
+    params: {temperature: 0.0, max_tokens: 30}
+    grade: {type: regex_any, value: ["20(2[0-9]|1[0-9])"]}
+    rationale: 只校验给出了近期年份；旧版模型/伪装的模型可能给出很早的截止时间。

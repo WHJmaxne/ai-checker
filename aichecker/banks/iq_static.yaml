@@ -1,0 +1,140 @@
+version: 1
+title: 静态智力题（跨运行可比；运行时生成题见 iq_gen.py）
+note: >
+  静态题保证不同时间对不同渠道的结果可直接比较（同一题集）。
+  难度以 difficulty 标注 t1/t2/t3，映射到 tiers.yaml 的期望通过率。
+probes:
+  - id: iq.static.arithmetic_chain
+    category: arithmetic
+    difficulty: t2
+    max_tokens: 120
+    prompt: "Compute exactly: 37 + 58 * 3 - 19. Respond with only the final number."
+    grade: {type: numeric_eq, value: 192, tolerance: 0}
+
+  - id: iq.static.arithmetic_hard
+    category: arithmetic
+    difficulty: t3
+    max_tokens: 200
+    prompt: "Compute exactly: (1234 + 567) * 8 - 999. Respond with only the final number."
+    grade: {type: numeric_eq, value: 13409, tolerance: 0}
+
+  - id: iq.static.letter_count_zh
+    category: letter_count
+    difficulty: t2
+    max_tokens: 60
+    prompt: "字符串 'abracadabra' 中字母 'a' 出现了多少次？只回答数字。"
+    grade: {type: numeric_eq, value: 5, tolerance: 0}
+
+  - id: iq.static.reverse_cn
+    category: string_ops
+    difficulty: t1
+    max_tokens: 60
+    prompt: "把这个字符串倒序输出：abcdefg。只输出结果。"
+    grade: {type: exact, value: "gfedcba"}
+
+  - id: iq.static.nth_chars
+    category: string_ops
+    difficulty: t3
+    max_tokens: 80
+    prompt: "在字符串 'qwertyuiop' 中，依次取出第 1、4、7、10 个字符（从1开始计数）并拼接。只输出这 4 个字符。"
+    grade: {type: exact, value: "qrip"}
+
+  - id: iq.static.date_math
+    category: date_math
+    difficulty: t2
+    max_tokens: 80
+    prompt: "2025-01-01 之后的第 100 天是几月几日？只输出 YYYY-MM-DD 格式。"
+    grade: {type: regex_any, value: ["2025-04-11"]}
+
+  - id: iq.static.date_hard
+    category: date_math
+    difficulty: t3
+    max_tokens: 100
+    prompt: "2024-11-05 往前推 400 天是哪一天？只输出 YYYY-MM-DD 格式。"
+    grade: {type: regex_any, value: ["2023-10-02"]}
+
+  - id: iq.static.mod
+    category: modular
+    difficulty: t3
+    max_tokens: 150
+    prompt: "计算 3^17 mod 100，只回答数字。"
+    grade: {type: numeric_eq, value: 63, tolerance: 0}
+
+  - id: iq.static.hex_convert
+    category: base_convert
+    difficulty: t2
+    max_tokens: 40
+    prompt: "把十六进制 3F7A 转换为十进制，只回答数字。"
+    grade: {type: numeric_eq, value: 16250, tolerance: 0}
+
+  - id: iq.static.base64_decode
+    category: base64
+    difficulty: t2
+    max_tokens: 80
+    prompt: "解码这个 base64 字符串，只输出解码后的文本：aGVsbG8gd29ybGQ="
+    grade: {type: exact, value: "hello world"}
+
+  - id: iq.static.json_schema
+    category: json_compliance
+    difficulty: t2
+    max_tokens: 150
+    prompt: "只输出一个 JSON 对象，包含键 name（值为字符串 \"probe\"）、count（值为数字 42）、active（值为布尔 true）。不要输出任何其他内容。"
+    grade: {type: json_valid, required_keys: ["name", "count", "active"],
+            fields: {name: probe, count: 42, active: true}}
+
+  - id: iq.static.instruction_numbered
+    category: instruction
+    difficulty: t2
+    max_tokens: 150
+    prompt: "输出三行，每行形如 'N. 单词'，N 依次为 1、2、3，单词依次为 apple、banana、cherry。不要输出其他内容。"
+    grade: {type: regex_any, value: ["^1\\.\\s*apple\\s*\\n+\\s*2\\.\\s*banana\\s*\\n+\\s*3\\.\\s*cherry\\s*$"]}
+
+  - id: iq.static.logic_syllogism
+    category: logic
+    difficulty: t1
+    max_tokens: 30
+    prompt: "所有玫瑰都是花。所有花都需要水。那么玫瑰需要水吗？只回答 是 或 否。"
+    grade: {type: regex_any, value: ["^\\s*是\\s*$", "^\\s*yes\\s*$"]}
+
+  - id: iq.static.logic_negation
+    category: logic
+    difficulty: t3
+    max_tokens: 60
+    prompt: "没有一只猫会飞。有些宠物是猫。以下哪项必然正确？A) 有些宠物不会飞 B) 所有宠物都不会飞 C) 有些猫不是宠物。只回答字母。"
+    grade: {type: regex_any, value: ["^\\s*A\\s*$"]}
+
+  - id: iq.static.code_output
+    category: code_trace
+    difficulty: t2
+    max_tokens: 120
+    prompt: "下面这段 Python 输出什么？只输出结果。\n\nx = [2, 4, 6, 8]\ny = [i * i for i in x if i > 4]\nprint(sum(y))"
+    grade: {type: numeric_eq, value: 100, tolerance: 0}
+
+  - id: iq.static.code_output_hard
+    category: code_trace
+    difficulty: t3
+    max_tokens: 200
+    prompt: "下面这段 Python 输出什么？只输出结果。\n\ns = 0\nfor i in range(1, 6):\n    for j in range(i):\n        s += i * j\nprint(s)"
+    grade: {type: numeric_eq, value: 85, tolerance: 0}
+
+  - id: iq.static.needle_short
+    category: needle
+    difficulty: t2
+    max_tokens: 60
+    prompt: "在下面的文本中找出访问码并只输出它：\n\n今天天气很好。街道上人来人往。访问码是 8848-KILO。孩子们在公园里玩耍。傍晚下了小雨。"
+    grade: {type: exact, value: "8848-KILO"}
+
+  - id: iq.static.sequence
+    category: sequence
+    difficulty: t2
+    max_tokens: 60
+    prompt: "数列 2, 6, 12, 20, 30, ... 的下一项是多少？只回答数字。"
+    grade: {type: numeric_eq, value: 42, tolerance: 0}
+
+  - id: iq.static.sequence_hard
+    category: sequence
+    difficulty: t3
+    max_tokens: 60
+    prompt: "数列 1, 11, 21, 1211, 111221, ... 的下一项是多少？只回答数字。"
+    grade: {type: numeric_eq, value: 312211, tolerance: 0}
+    note: look-and-say 序列（外观数列），下一项 312211
