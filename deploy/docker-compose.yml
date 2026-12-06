@@ -1,0 +1,53 @@
+# ai-checker 本体（Web + 调度器）与同步服务（面板 → 目标 → 调度 → 报告）
+# 启动： cd deploy && docker compose up -d --build
+# 访问： http://127.0.0.1:8787
+#
+# 网络说明：用 host 网络，才能像"同机部署"一样扫描 127.0.0.1 上的三个面板端口
+# （new-api:3000 / one-api:3001 / sub2api:8080），并访问发布到本机的面板数据库端口。
+name: ai-checker
+
+x-aichecker-common: &aichecker-common
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: aichecker:local
+  restart: unless-stopped
+  network_mode: host
+  environment:
+    TZ: Asia/Shanghai
+    AICHECKER_HOST: "127.0.0.1"
+    AICHECKER_PORT: "8787"
+    # 上游需要代理时使用宿主机代理；请按本机环境调整以下端口
+    # host 网络 + WSL mirrored 模式下，127.0.0.1 与 Windows 共享，直接可用
+    HTTP_PROXY: "http://127.0.0.1:10808"
+    HTTPS_PROXY: "http://127.0.0.1:10808"
+    # 面板与数据库端口（127.0.0.1:3000/3001/8080/15432）必须直连，不走代理
+    NO_PROXY: "127.0.0.1,localhost,::1"
+  volumes:
+    - ../data:/app/data
+    - ../config.yaml:/app/config.yaml
+    # 面板 SQLite（只读）：直读渠道 key，面板接口不回传 key
+    - panels_newapi-data:/panels/new-api/data:ro
+    - panels_oneapi-data:/panels/one-api/data:ro
+
+services:
+  aichecker:
+    <<: *aichecker-common
+    container_name: aichecker
+    # --scan：启动前先自动发现同机面板
+    command: ["python", "run.py", "--scan"]
+
+  aichecker-sync:
+    <<: *aichecker-common
+    container_name: aichecker-sync
+    # 每 5 分钟：重新发现 → 读取各面板"正在调度中"的账号 → 按 data/check_models.yaml
+    # 维护检测目标与 30 分钟调度 → 把已完成的检测报告导出到 data/evidence/reports/
+    command: ["python", "tools/panel_sync.py", "--watch", "--interval", "300", "--export-reports"]
+
+volumes:
+  panels_newapi-data:
+    external: true
+    name: panels_newapi-data
+  panels_oneapi-data:
+    external: true
+    name: panels_oneapi-data

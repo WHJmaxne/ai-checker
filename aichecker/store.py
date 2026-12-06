@@ -332,11 +332,20 @@ class Store:
             ),
         )
 
-    def list_instances(self) -> list[dict[str, Any]]:
-        return self.query(
+    def list_instances(self, limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        sql = (
             "SELECT i.*, (SELECT COUNT(*) FROM channels c WHERE c.instance_id=i.id)"
-            " AS channel_count FROM instances i ORDER BY i.updated_at DESC"
+            " AS channel_count FROM instances i ORDER BY i.updated_at DESC, i.id DESC"
         )
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        return self.query(sql, tuple(params))
+
+    def count_instances(self) -> int:
+        row = self.query_one("SELECT COUNT(*) AS total FROM instances")
+        return int((row or {}).get("total") or 0)
 
     def get_instance(self, instance_id: int) -> dict[str, Any] | None:
         return self.query_one("SELECT * FROM instances WHERE id=?", (instance_id,))
@@ -390,12 +399,28 @@ class Store:
             ),
         )
 
-    def list_channels(self, instance_id: int | None = None) -> list[dict[str, Any]]:
-        if instance_id:
-            return self.query(
-                "SELECT * FROM channels WHERE instance_id=? ORDER BY id", (instance_id,)
+    def list_channels(self, instance_id: int | None = None,
+                      limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        if instance_id is not None:
+            sql = "SELECT * FROM channels WHERE instance_id=? ORDER BY id"
+            params: list[Any] = [instance_id]
+        else:
+            sql = "SELECT * FROM channels ORDER BY id"
+            params = []
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        return self.query(sql, tuple(params))
+
+    def count_channels(self, instance_id: int | None = None) -> int:
+        if instance_id is not None:
+            row = self.query_one(
+                "SELECT COUNT(*) AS total FROM channels WHERE instance_id=?",
+                (instance_id,),
             )
-        return self.query("SELECT * FROM channels ORDER BY id")
+        else:
+            row = self.query_one("SELECT COUNT(*) AS total FROM channels")
+        return int((row or {}).get("total") or 0)
 
     # -- targets --------------------------------------------------------
     def add_target(self, **fields: Any) -> int:
@@ -475,13 +500,27 @@ class Store:
     def get_run(self, run_id: int) -> dict[str, Any] | None:
         return self.query_one("SELECT * FROM runs WHERE id=?", (run_id,))
 
-    def list_runs(self, limit: int = 100, target_id: int | None = None) -> list[dict[str, Any]]:
-        if target_id:
-            return self.query(
-                "SELECT * FROM runs WHERE target_id=? ORDER BY id DESC LIMIT ?",
-                (target_id, limit),
+    def list_runs(self, limit: int | None = 100, target_id: int | None = None,
+                  offset: int = 0) -> list[dict[str, Any]]:
+        if target_id is not None:
+            sql = "SELECT * FROM runs WHERE target_id=? ORDER BY id DESC"
+            params: list[Any] = [target_id]
+        else:
+            sql = "SELECT * FROM runs ORDER BY id DESC"
+            params = []
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        return self.query(sql, tuple(params))
+
+    def count_runs(self, target_id: int | None = None) -> int:
+        if target_id is not None:
+            row = self.query_one(
+                "SELECT COUNT(*) AS total FROM runs WHERE target_id=?", (target_id,)
             )
-        return self.query("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+        else:
+            row = self.query_one("SELECT COUNT(*) AS total FROM runs")
+        return int((row or {}).get("total") or 0)
 
     # -- results / findings ---------------------------------------------
     def add_result(self, run_id: int, check_id: str, title: str, status: str,
@@ -517,8 +556,8 @@ class Store:
             ),
         )
 
-    def list_findings(self, run_id: int | None = None, limit: int = 500,
-                      severity: str | None = None) -> list[dict[str, Any]]:
+    def list_findings(self, run_id: int | None = None, limit: int | None = 500,
+                      severity: str | None = None, offset: int = 0) -> list[dict[str, Any]]:
         sql = "SELECT * FROM findings"
         params: list[Any] = []
         where = []
@@ -530,9 +569,30 @@ class Store:
             params.append(severity)
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY id DESC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        elif offset:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(offset)
         return self.query(sql, tuple(params))
+
+    def count_findings(self, run_id: int | None = None,
+                       severity: str | None = None) -> int:
+        sql = "SELECT COUNT(*) AS total FROM findings"
+        params: list[Any] = []
+        where = []
+        if run_id is not None:
+            where.append("run_id=?")
+            params.append(run_id)
+        if severity:
+            where.append("severity=?")
+            params.append(severity)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        row = self.query_one(sql, tuple(params))
+        return int((row or {}).get("total") or 0)
 
     # -- probe records ---------------------------------------------------
     def add_probe_record(self, **fields: Any) -> int:
@@ -571,11 +631,23 @@ class Store:
             ),
         )
 
-    def list_probe_records(self, run_id: int, limit: int = 1000) -> list[dict[str, Any]]:
-        return self.query(
-            "SELECT * FROM probe_records WHERE run_id=? ORDER BY id LIMIT ?",
-            (run_id, limit),
+    def list_probe_records(self, run_id: int, limit: int | None = 1000,
+                           offset: int = 0) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM probe_records WHERE run_id=? ORDER BY id"
+        params: list[Any] = [run_id]
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        elif offset:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(offset)
+        return self.query(sql, tuple(params))
+
+    def count_probe_records(self, run_id: int) -> int:
+        row = self.query_one(
+            "SELECT COUNT(*) AS total FROM probe_records WHERE run_id=?", (run_id,)
         )
+        return int((row or {}).get("total") or 0)
 
     # -- profiles --------------------------------------------------------
     def upsert_profile(self, model: str, source: str, target_id: int | None,
@@ -589,10 +661,30 @@ class Store:
             (model, family, source, target_id, version, _json_dumps(data), time.time()),
         )
 
-    def get_profiles(self, model: str | None = None) -> list[dict[str, Any]]:
+    def get_profiles(self, model: str | None = None,
+                     limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM profiles"
+        params: list[Any] = []
         if model:
-            return self.query("SELECT * FROM profiles WHERE model=?", (model,))
-        return self.query("SELECT * FROM profiles ORDER BY model, source")
+            sql += " WHERE model=?"
+            params.append(model)
+        else:
+            sql += " ORDER BY model, source, id"
+        if model:
+            sql += " ORDER BY source, id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        return self.query(sql, tuple(params))
+
+    def count_profiles(self, model: str | None = None) -> int:
+        sql = "SELECT COUNT(*) AS total FROM profiles"
+        params: tuple[Any, ...] = ()
+        if model:
+            sql += " WHERE model=?"
+            params = (model,)
+        row = self.query_one(sql, params)
+        return int((row or {}).get("total") or 0)
 
     # -- schedules -------------------------------------------------------
     def add_schedule(self, target_ids: list[int], suite: list[str],
@@ -607,8 +699,17 @@ class Store:
             ),
         )
 
-    def list_schedules(self) -> list[dict[str, Any]]:
-        return self.query("SELECT * FROM schedules ORDER BY id")
+    def list_schedules(self, limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM schedules ORDER BY id"
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        return self.query(sql, tuple(params))
+
+    def count_schedules(self) -> int:
+        row = self.query_one("SELECT COUNT(*) AS total FROM schedules")
+        return int((row or {}).get("total") or 0)
 
     def update_schedule(self, schedule_id: int, **fields: Any) -> None:
         allowed = {"enabled", "last_run_at", "next_run_at", "interval_minutes", "suite", "target_ids"}

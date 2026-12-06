@@ -1,6 +1,7 @@
 """Check registry — importing this package registers every check."""
 from .base import (  # noqa: F401
     REGISTRY,
+    SUITE_ANNOTATIONS,
     Budget,
     Check,
     CheckContext,
@@ -20,8 +21,17 @@ from . import billing  # noqa: F401
 from . import protocol_attestation  # noqa: F401
 from . import context_integrity  # noqa: F401
 from . import reasoning  # noqa: F401
+from . import cache  # noqa: F401
+from . import tools  # noqa: F401
+from . import web  # noqa: F401
+from . import knowledge  # noqa: F401
+from . import token_inflation  # noqa: F401
+from . import thinking  # noqa: F401
+from . import deepseek_official  # noqa: F401
+from . import kimi_kvv  # noqa: F401
+from . import vision  # noqa: F401
 
 __all__ = [
-    "REGISTRY", "Budget", "Check", "CheckContext", "all_checks",
-    "default_suite", "get_check", "register",
+    "REGISTRY", "SUITE_ANNOTATIONS", "Budget", "Check", "CheckContext",
+    "all_checks", "default_suite", "get_check", "register",
 ]

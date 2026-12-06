@@ -6,6 +6,7 @@ import ipaddress
 import socket
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -54,8 +55,15 @@ async def fingerprint_base_url(base_url: str, timeout_ms: int = 4000,
     """Run all panel probes against one base URL; keep the best hypothesis."""
     timeout = httpx.Timeout(timeout_ms / 1000.0, connect=timeout_ms / 1000.0)
     best: InstanceInfo | None = None
+    hostname = urlsplit(base_url).hostname or ""
+    local = hostname in {"localhost", "host.docker.internal", "gateway.docker.internal"}
+    try:
+        address = ipaddress.ip_address(hostname)
+        local = local or address.is_loopback or address.is_private
+    except ValueError:
+        pass
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True,
-                                 verify=False) as client:
+                                 verify=False, trust_env=not local) as client:
         for name, probe in fingerprints.PROBES:
             try:
                 kind, score, evidence, meta = await probe(client, base_url)

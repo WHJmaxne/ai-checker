@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import json
 import random
 from typing import Any
 
@@ -19,9 +20,11 @@ GRADE_TYPES = {"numeric_eq", "exact", "regex_any", "json_valid"}
 
 def _item(item_id: str, family: str, difficulty: str, prompt: str,
           grade_spec: dict[str, Any], max_tokens: int = 200) -> dict[str, Any]:
+    strict_grade = dict(grade_spec)
+    strict_grade.setdefault("strict", True)
     return {
         "id": item_id, "family": family, "difficulty": difficulty,
-        "prompt": prompt, "grade": grade_spec, "max_tokens": max_tokens,
+        "prompt": prompt, "grade": strict_grade, "max_tokens": max_tokens,
     }
 
 
@@ -40,8 +43,13 @@ def gen_arithmetic(rng: random.Random, difficulty: str, count: int) -> list[dict
             operand = rng.randint(2, bound)
             if op == "-" and operand > value and difficulty == "t1":
                 op, operand = "+", operand
-            expr += f" {op} {operand}"
-            value = eval(f"{value} {op} {operand}")  # noqa: S307 - controlled ops only
+            expr = f"({expr} {op} {operand})"
+            if op == "+":
+                value += operand
+            elif op == "-":
+                value -= operand
+            else:
+                value *= operand
         items.append(_item(
             f"iq.arith.{difficulty}.{i}", "arithmetic", difficulty,
             f"Compute exactly: {expr}. Respond with only the final number.",
@@ -170,8 +178,7 @@ def gen_json_compliance(rng: random.Random, difficulty: str, count: int) -> list
                 fields[name] = rng.randint(10, 99)
             else:
                 fields[name] = "".join(rng.choice("abcdef") for _ in range(5))
-        pairs = ", ".join(f'"{k}": {"**" if isinstance(v, int) else v!r}'.replace("'", '"')
-                          for k, v in fields.items())
+        pairs = json.dumps(fields, ensure_ascii=False)[1:-1]
         items.append(_item(
             f"iq.json.{difficulty}.{i}", "json_compliance", difficulty,
             f"Return a single JSON object with exactly these key/value pairs: {pairs}. "
@@ -197,20 +204,23 @@ def gen_instruction_constraints(rng: random.Random, difficulty: str, count: int)
             ))
         elif difficulty == "t2":
             number = rng.randint(11, 40)
+            expected = " ".join(str(n) for n in range(1, number + 1)) + " DONE"
             prompt = (f"Write the first {number} positive integers separated by single spaces, "
                       "then on the same line write the word DONE. Output nothing else.")
             items.append(_item(
                 f"iq.instr.{difficulty}.{i}", "instruction", difficulty, prompt,
-                {"type": "regex_any", "value": [rf"^1 2 3 .*\b{number}\b\s*DONE\.?$"]},
+                {"type": "exact", "value": expected},
                 max_tokens=400,
             ))
         else:
             target = rng.randint(3, 6)
             prompt = (f"Write exactly {target} sentences. Each sentence must be exactly 4 words long. "
                       "Output the sentences one per line, no numbering, no extra text.")
+            line = r"\S+ \S+ \S+ \S+"
+            pattern = rf"^(?:{line}{chr(10)}){{{target - 1}}}{line}$"
             items.append(_item(
                 f"iq.instr.{difficulty}.{i}", "instruction", difficulty, prompt,
-                {"type": "regex_any", "value": [rf"^(\S+ \S+ \S+ \S+\n?){{{target}}}$"]},
+                {"type": "regex_any", "value": [pattern]},
                 max_tokens=400,
             ))
     return items
@@ -226,20 +236,20 @@ def gen_logic(rng: random.Random, difficulty: str, count: int) -> list[dict]:
             prompt = (f"All {s} are {p}. We know that specific item X is a {s[:-1]}. "
                       f"Is X necessarily {p}? Respond with only YES or NO.")
             items.append(_item(f"iq.logic.{difficulty}.{i}", "logic", difficulty, prompt,
-                               {"type": "exact", "value": "yes"}, max_tokens=20))
+                               {"type": "regex_any", "value": [r"^yes$"]}, max_tokens=20))
         elif difficulty == "t2":
             a, b, c = rng.sample(sets, 3)
             prompt = (f"All {a} are {b}. No {b} are {c}. Consider an item that is a {a[:-1]}. "
                       f"Can it be a {c[:-1]}? Respond with only YES or NO.")
             items.append(_item(f"iq.logic.{difficulty}.{i}", "logic", difficulty, prompt,
-                               {"type": "exact", "value": "no"}, max_tokens=20))
+                               {"type": "regex_any", "value": [r"^no$"]}, max_tokens=20))
         else:
             a, b, c = rng.sample(sets, 3)
             prompt = (f"Some {a} are {b}. All {b} are {c}. Which statement is necessarily true?\n"
                       f"A) Some {a} are {c}\nB) All {a} are {c}\nC) No {a} are {c}\n"
                       "Respond with only the letter.")
             items.append(_item(f"iq.logic.{difficulty}.{i}", "logic", difficulty, prompt,
-                               {"type": "regex_any", "value": [r"\bA\b"]}, max_tokens=20))
+                               {"type": "regex_any", "value": [r"^a$"]}, max_tokens=20))
     return items
 
 

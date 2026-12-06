@@ -10,6 +10,25 @@ from ..models import ChatMessage, ProbeRequest, ProbeResponse
 from .base import CheckContext
 
 
+_MEASUREMENT_WORDS = tuple("""
+about across after again against almost along already also although among around
+because before below between both call came change clear close common country
+day each early earth enough every example fact family few first follow found
+friend from front good great group hand help here high home house idea into
+just keep kind large later learn light little long made make many matter might
+money month move music never new next night number often once other place point
+power problem public question quick reason right river same school service set
+small something sound state still story study take tell than their there these
+thing think three through time together under until used value walk water way
+well went were what where which while white whole world would write years young
+""".split())
+
+
+def sample_measurement_words(ctx: CheckContext, count: int) -> list[str]:
+    """Generate ordinary-language probe text instead of tokenizer-hostile hex."""
+    return [ctx.rng.choice(_MEASUREMENT_WORDS) for _ in range(max(0, count))]
+
+
 # --------------------------------------------------------------------------
 # statistics
 # --------------------------------------------------------------------------
@@ -180,51 +199,64 @@ def extract_self_reported_names(text: str) -> list[str]:
 
 async def tokenizer_identity_probe(ctx: CheckContext, *, text_len_tokens: int = 700,
                                    samples: int = 2) -> dict[str, Any]:
-    """Measure reported prompt tokens against an exactly-known local count.
+    """Compare reported usage with a character estimate on growing chat history.
 
-    Uses a fixed random-but-reproducible text (seeded by the context RNG so
-    the panel cannot precompute a mapping) and compares
-    ``usage.prompt_tokens`` with the client-side exact/estimate count.
-    Returns a structured measurement dict.
+    The sample uses ordinary words and carries prior turns forward. Hex strings
+    are deliberately avoided because their tokenizer density is unusually high
+    and is not represented by character-based estimates.
     """
-    from ..probes.tokenizers import count_messages
+    from ..probes.tokenizers import count_messages, family_of
 
     model = ctx.spec.model
-    ratios: list[float] = []
-    details: list[dict[str, Any]] = []
+    history: list[ChatMessage] = []
+    rows: list[dict[str, Any]] = []
     for i in range(samples):
-        # Build a token-dense payload: unique hex words, no whitespace tricks.
-        words = [f"{ctx.rng.randrange(16**6):06x}" for _ in range(text_len_tokens)]
-        body = " ".join(words)
-        messages = [{"role": "user", "content": f"Reply with the single word: ok\n\n{body}"}]
-        local, method = count_messages(model, messages)
+        word_count = max(20, round(text_len_tokens * (i + 1) / max(1, samples)))
+        body = " ".join(sample_measurement_words(ctx, word_count))
+        current = ChatMessage(
+            role="user",
+            content=f"Read this ordinary text and reply only with OK:\n\n{body}",
+        )
+        messages = [*history, current]
+        local, method = count_messages(
+            model, [message.model_dump() for message in messages])
         resp = await ctx.chat(ProbeRequest(
-            model=model, messages=[ChatMessage(role="user", content=messages[0]["content"])],
-            temperature=0.0, max_tokens=4, purpose="tokenizer_identity",
-            tags={"sample": i},
+            model=model, messages=messages, temperature=0.0, max_tokens=4,
+            purpose="tokenizer_identity", tags={"sample": i},
         ), est_tokens=local)
         reported = resp.usage.prompt_tokens if resp.usage else None
         entry = {
             "sample": i,
+            "turns": len(messages),
             "local_tokens": local,
             "local_method": method,
             "reported_prompt_tokens": reported,
             "ok": resp.ok,
             "error": resp.error,
         }
-        if reported and local:
-            ratio = reported / local
-            ratios.append(ratio)
-            entry["ratio"] = round(ratio, 4)
+        if reported is not None and local:
+            entry["ratio"] = round(reported / local, 4)
             entry["delta"] = reported - local
-        details.append(entry)
-    avg_ratio = mean(ratios) if ratios else None
+        rows.append(entry)
+        history.extend((current,))
+        if resp.text:
+            history.append(ChatMessage(role="assistant", content=resp.text.strip()))
+
+    valid = [row for row in rows if row.get("ok") is True
+             and isinstance(row.get("local_tokens"), (int, float))
+             and row["local_tokens"] > 0
+             and isinstance(row.get("reported_prompt_tokens"), (int, float))]
+    local_total = sum(row["local_tokens"] for row in valid)
+    reported_total = sum(row["reported_prompt_tokens"] for row in valid)
+    aggregate_ratio = reported_total / local_total if local_total else None
     return {
-        "samples": details,
-        "avg_ratio": round(avg_ratio, 4) if avg_ratio is not None else None,
-        "avg_delta": round(mean([d.get("delta", 0) for d in details if "delta" in d]), 1)
-        if ratios else None,
-        "available": bool(ratios),
+        "samples": rows,
+        "avg_ratio": round(aggregate_ratio, 4) if aggregate_ratio is not None else None,
+        "avg_delta": round(sum(row["delta"] for row in valid) / len(valid), 1)
+        if valid else None,
+        "available": bool(valid),
+        "estimator": ("character_0.3_0.6" if family_of(model) == "deepseek"
+                      else "model_heuristic"),
     }
 
 
@@ -303,6 +335,22 @@ def similarity(a: str, b: str) -> float:
 
 def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def hit_output_cap(response: Any, budget: int) -> bool:
+    """True when a response used up the requested output budget.
+
+    Reasoning-style relays count the reasoning trace inside completion_tokens, so
+    a small max_tokens can be consumed entirely by the trace, leaving an empty
+    or cut-off visible answer. Callers use this to retry with a larger budget or
+    to avoid judging a truncated answer.
+    """
+    usage = getattr(response, "usage", None)
+    if usage is None or getattr(usage, "completion_tokens", None) is None:
+        return False
+    if getattr(response, "finish_reason", None) == "length":
+        return True
+    return int(usage.completion_tokens) >= max(1, int(budget) - 2)
 
 
 def random_word(ctx: CheckContext, syllables: int = 6) -> str:

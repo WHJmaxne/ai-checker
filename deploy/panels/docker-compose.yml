@@ -1,0 +1,49 @@
+# 同机三面板场景：new-api（官方版）+ one-api（官方版）
+# 启动： cd deploy/panels && docker compose up -d
+# 端口： new-api -> 127.0.0.1:3000 ；one-api -> 127.0.0.1:3001（官方默认都是 3000，这里错开）
+# 数据： 命名卷 panels_newapi-data / panels_oneapi-data（SQLite：/data/one-api.db）
+#         ai-checker 只读挂载这两个卷来直读渠道 key（见 deploy/docker-compose.yml）
+name: panels
+
+services:
+  new-api:
+    image: calciumion/new-api:latest
+    container_name: new-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - newapi-data:/data
+    environment:
+      TZ: Asia/Shanghai
+      # 面板自身出网（转发请求/测速）需要代理时打开；WSL 内一般可用 host-gateway：
+      # HTTP_PROXY:  "http://host.docker.internal:7897"
+      # HTTPS_PROXY: "http://host.docker.internal:7897"
+      # NO_PROXY:    "127.0.0.1,localhost,::1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  one-api:
+    # 注：Docker Hub 上 songquanpeng/one-api 不存在（UNAUTHORIZED），官方镜像仓库名为 justsong/one-api
+    image: justsong/one-api:latest
+    container_name: one-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - oneapi-data:/data
+    environment:
+      TZ: Asia/Shanghai
+      # 首次启动自动创建 root 系统管理令牌（值为 deploy/panels/.env 中的 ONEAPI_ROOT_ACCESS_TOKEN）
+      INITIAL_ROOT_ACCESS_TOKEN: "${ONEAPI_ROOT_ACCESS_TOKEN}"
+      # HTTP_PROXY:  "http://host.docker.internal:7897"
+      # HTTPS_PROXY: "http://host.docker.internal:7897"
+      # NO_PROXY:    "127.0.0.1,localhost,::1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  newapi-data:
+    name: panels_newapi-data
+  oneapi-data:
+    name: panels_oneapi-data

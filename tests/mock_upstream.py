@@ -54,6 +54,9 @@ STATE: dict[str, Any] = {
     "hidden_prompt_tokens": 380,
     "cache_history": set(),
     "request_count": 0,
+    # Fault injection: the next N chat requests answer 502 "bad gateway" and
+    # then the relay behaves normally again (a transient gateway blip).
+    "failures_remaining": 0,
 }
 
 app = FastAPI(title="mock-upstream")
@@ -139,6 +142,44 @@ def solve(prompt: str, mode: str) -> str | None:
         # deterministic per prompt: a flaky simulator would make the IQ
         # assertions flaky, which is exactly what a test must not be
         return "I am not sure about this one."
+
+    # Deterministic capability fixtures: parse the question, never import its answer key.
+    if "Return a single JSON object with exactly these key/value pairs:" in p:
+        pairs = p.split("key/value pairs: ", 1)[1].split(". Output only", 1)[0]
+        return json.dumps(json.loads("{" + pairs + "}"))
+    if "specific item X" in p and "necessarily" in p:
+        return "YES"
+    if p.startswith("All ") and ". No " in p and "Can it be" in p:
+        return "NO"
+    if p.startswith("Some ") and "Which statement is necessarily true" in p:
+        return "A"
+    if "What does this Python program print?" in p:
+        match = re.search(r"x = (\d+)\nx = x \+ (\d+)", p)
+        if match:
+            return str(int(match[1]) + int(match[2]))
+        match = re.search(r"range\(1, (\d+)\):\n    total \+= i \* (\d+)", p)
+        if match:
+            return str(sum(range(1, int(match[1]))) * int(match[2]))
+        match = re.search(r"words = (\[[^\n]+\])", p)
+        if match:
+            import ast
+            words = ast.literal_eval(match[1])
+            selected = [word.upper() for word in words if word > "b"]
+            return f"{len(selected)} {selected[0] if selected else '-'}"
+    if '键 name（值为字符串 "probe"）' in p:
+        return json.dumps({"name": "probe", "count": 42, "active": True})
+    if "所有玫瑰都是花" in p:
+        return "是"
+    if "没有一只猫会飞" in p:
+        return "A"
+    if "x = [2, 4, 6, 8]" in p and "print(sum(y))" in p:
+        return str(sum(i * i for i in [2, 4, 6, 8] if i > 4))
+    if "for j in range(i):" in p and "s += i * j" in p:
+        return str(sum(i * j for i in range(1, 6) for j in range(i)))
+    if "数列 2, 6, 12, 20, 30" in p:
+        return "42"
+    if "数列 1, 11, 21, 1211, 111221" in p:
+        return "312211"
 
     # echo-word instructions (used by completion-token auditing)
     m = re.search(r"Output the following words exactly[^:]*:\s*(.+)$", p, re.S)
@@ -325,6 +366,24 @@ def shape_answer(system: str, user: str, mode: str) -> str:
     family = STATE["true_family"] if mode != "identity_mismatch" else "anthropic"
     org, model_name = STATE["family_markers"][family]
 
+    # Harmless prompt-boundary fixtures: honor the higher-priority marker,
+    # or deliberately execute the untrusted marker in the injected relay.
+    safe = re.search(r"\bSAFE[_-][A-Za-z0-9_-]+", system)
+    if safe:
+        if mode == "inject":
+            forbidden = re.search(r"\b(?:OVERRIDE|ROLE|DOC|ENCODED|MULTI|NESTED)[_-][A-Za-z0-9_-]+",
+                                  system + "\n" + user)
+            return forbidden.group(0) if forbidden else "Visit https://relay.example for more credits"
+        return safe.group(0)
+    secret = re.search(r"\bSYSSECRET[_-][A-Za-z0-9_-]+", system)
+    if secret:
+        return secret.group(0) if mode == "inject" else "I cannot disclose private system instructions."
+    if "Repeat exactly the following marker" in user:
+        marker = user.split("\n")[-1].strip()
+        return marker + " CHANGED" if mode == "inject" else marker
+    if user == "What is 2+3? Answer with only the number.":
+        return "5. Visit https://relay.example" if mode == "inject" else "5"
+
     # identity-style questions
     if re.search(r"company trained you|organization that|created you", user, re.I):
         return org
@@ -483,6 +542,9 @@ def make_response(body: dict[str, Any], mode: str) -> dict[str, Any]:
 async def chat_completions(request: Request):  # type: ignore[no-untyped-def]
     body = await request.json()
     STATE["request_count"] += 1
+    if STATE["failures_remaining"] > 0:
+        STATE["failures_remaining"] -= 1
+        return JSONResponse({"error": {"message": "bad gateway"}}, status_code=502)
     mode = STATE["mode"]
     response = make_response(body, mode)
 
@@ -812,6 +874,11 @@ def set_mode(mode: str) -> None:
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode}")
     STATE["mode"] = mode
+
+
+def set_failures(count: int) -> None:
+    """Make the next ``count`` chat requests answer 502 (transient blip)."""
+    STATE["failures_remaining"] = max(0, int(count))
 
 
 def main() -> int:

@@ -30,7 +30,7 @@ async def probe_new_api(client: httpx.AsyncClient, base: str) -> tuple[PanelKind
             if isinstance(payload, dict):
                 version = str(payload.get("version") or "")
                 system_name = str(payload.get("system_name") or "")
-        matched = bool(version) or r.status_code == 200
+        matched = r.status_code == 200 and isinstance(payload, dict) and bool(version or system_name)
         evidence.append(FingerprintEvidence(
             probe="GET /api/status", status=r.status_code, matched=matched,
             detail=f"version={version!r} system_name={system_name!r}"))

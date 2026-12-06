@@ -96,6 +96,13 @@ def test_estimate_mixed_language():
     assert 70 < zh < 110 and 50 < en < 130
 
 
+def test_deepseek_uses_reference_character_estimate():
+    latin, latin_method = count_or_estimate("deepseek-v4.1-flash-1017", "a" * 10)
+    cjk, cjk_method = count_or_estimate("deepseek-v4.1-flash-1017", "中" * 10)
+    assert (latin, cjk) == (3, 6)
+    assert latin_method == cjk_method == "estimate"
+
+
 # ------------------------------------------------------------ generators
 def test_generator_determinism_and_gradability():
     items_a = generate_items("t2", 1, seed=123)

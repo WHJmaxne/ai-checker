@@ -33,6 +33,24 @@ def _as_patterns(value: Any) -> list[str]:
     return []
 
 
+_STRICT_NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
+
+def _same_json_value(actual: Any, expected: Any) -> bool:
+    """Compare JSON values without Python's bool/int equality aliasing."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_json_value(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_json_value(left, right) for left, right in zip(actual, expected)
+        )
+    return actual == expected
+
+
 def grade(text: str, spec: dict[str, Any], raw: Any = None,
           finish_reason: str | None = None) -> GradeOutcome:
     """Run one grade spec against response text."""
@@ -44,8 +62,11 @@ def grade(text: str, spec: dict[str, Any], raw: Any = None,
 
     if gtype == "regex_any":
         patterns = _as_patterns(spec.get("value"))
+        matcher = re.fullmatch if spec.get("strict") is True else re.search
+        match_text = (unicodedata.normalize("NFKC", text or "").strip()
+                      if spec.get("strict") is True else norm)
         for pattern in patterns:
-            m = re.search(pattern, norm, re.IGNORECASE | re.DOTALL)
+            m = matcher(pattern, match_text, re.IGNORECASE | re.DOTALL)
             if m:
                 extracted["matched"] = pattern
                 return GradeOutcome(True, f"matched /{pattern}/", extracted)
@@ -76,8 +97,13 @@ def grade(text: str, spec: dict[str, Any], raw: Any = None,
         return GradeOutcome(not hit, f"not_contains({value!r})={not hit}", extracted)
 
     if gtype == "exact":
-        value = normalize(str(spec.get("value") or ""))
-        hit = norm == value
+        if spec.get("strict") is True:
+            actual = unicodedata.normalize("NFKC", text or "").strip()
+            expected = unicodedata.normalize("NFKC", str(spec.get("value") or "")).strip()
+        else:
+            actual = normalize(text)
+            expected = normalize(str(spec.get("value") or ""))
+        hit = actual == expected
         return GradeOutcome(hit, f"exact match={hit}", extracted)
 
     if gtype == "starts_with":
@@ -88,32 +114,66 @@ def grade(text: str, spec: dict[str, Any], raw: Any = None,
     if gtype == "numeric_eq":
         expected = spec.get("value")
         tolerance = float(spec.get("tolerance") or 0)
-        numbers = re.findall(r"-?\d+(?:\.\d+)?", (text or "").replace(",", ""))
-        if not numbers:
-            return GradeOutcome(False, "no number found", extracted)
-        candidates = [float(n) for n in numbers[:8]]
+        if spec.get("strict") is True:
+            response = unicodedata.normalize("NFKC", text or "")
+            single = re.fullmatch(rf"\s*({_STRICT_NUMBER})\s*[.!。]?\s*", response)
+            final_matches = list(re.finditer(
+                rf"(?i)(?<![A-Z0-9_])FINAL\s*[:：]\s*({_STRICT_NUMBER})(?![A-Z0-9_])",
+                response,
+            ))
+            if single:
+                answer = single.group(1)
+            elif (len(final_matches) == 1 and re.fullmatch(
+                    r"\s*[.!。]?\s*", response[final_matches[0].end():])):
+                # Explanations may contain other numbers only when one explicit
+                # FINAL label unambiguously identifies the answer at the end.
+                answer = final_matches[0].group(1)
+            else:
+                return GradeOutcome(False, "strict numeric response must be one number or end with one FINAL answer", extracted)
+            candidates = [float(answer.replace(",", ""))]
+        else:
+            numbers = re.findall(r"-?\d+(?:\.\d+)?", (text or "").replace(",", ""))
+            if not numbers:
+                return GradeOutcome(False, "no number found", extracted)
+            candidates = [float(n) for n in numbers[:8]]
         extracted["numbers"] = candidates
-        best = min(candidates, key=lambda c: abs(c - float(expected)))
+        best = candidates[0] if spec.get("strict") is True else min(
+            candidates, key=lambda c: abs(c - float(expected)))
         ok = abs(best - float(expected)) <= tolerance
-        return GradeOutcome(ok, f"closest={best} expected={expected}", extracted)
+        return GradeOutcome(ok, f"answer={best} expected={expected}", extracted)
 
     if gtype == "json_valid":
         required = spec.get("required_keys") or []
         field_expect = spec.get("fields") or {}
+        strict = spec.get("strict") is True
+        source = (unicodedata.normalize("NFKC", text or "").strip()
+                  if strict else _extract_json(text))
         try:
-            payload = json.loads(_extract_json(text))
+            payload = json.loads(source)
         except Exception as exc:
             return GradeOutcome(False, f"invalid JSON: {exc}", extracted)
         if not isinstance(payload, dict):
             return GradeOutcome(False, "JSON is not an object", extracted)
-        missing = [k for k in required if k not in payload]
-        if missing:
-            return GradeOutcome(False, f"missing keys {missing}", {"json": payload})
+        if strict:
+            expected_keys = set(required) | set(field_expect)
+            missing = sorted(expected_keys - payload.keys())
+            extra = sorted(payload.keys() - expected_keys)
+            if missing or extra:
+                return GradeOutcome(
+                    False, f"JSON keys differ: missing={missing}, extra={extra}",
+                    {"json": payload},
+                )
+        else:
+            missing = [k for k in required if k not in payload]
+            if missing:
+                return GradeOutcome(False, f"missing keys {missing}", {"json": payload})
         bad: list[str] = []
         for key, expected_value in field_expect.items():
             if key not in payload:
                 bad.append(f"{key} missing")
-            elif normalize(str(payload[key])) != normalize(str(expected_value)):
+            elif strict and not _same_json_value(payload[key], expected_value):
+                bad.append(f"{key} has wrong type or value")
+            elif not strict and normalize(str(payload[key])) != normalize(str(expected_value)):
                 bad.append(f"{key}={payload[key]!r} != {expected_value!r}")
         if bad:
             return GradeOutcome(False, "; ".join(bad), {"json": payload})

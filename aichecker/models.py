@@ -50,6 +50,7 @@ class RunStatus(str, enum.Enum):
     QUEUED = "queued"
     RUNNING = "running"
     DONE = "done"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELED = "canceled"
 
@@ -141,6 +142,20 @@ class ProbeResponse(BaseModel):
     latency_ms: int = 0
     ttft_ms: int | None = None
     stream_chunks: int = 0
+    # Safe structural projections, not replayable wire bodies. ProbeClient keeps
+    # at most 64 frames (first 16 + last 48), each <= 4096 UTF-8 JSON bytes.
+    stream_frames: list[dict[str, Any]] = Field(default_factory=list)
+    stream_evidence_truncated: bool = False
+    stream_parse_errors: int = 0
+    attempts: int = 1               # upstream calls spent on this probe (>= 2 = retried)
+    # Which egress route answered: "proxy" (environment proxy), "direct", or
+    # "" while unset. proxy_fallback marks the run where a dead proxy was
+    # bypassed after it rejected the tunnel.
+    route: str = ""
+    proxy_fallback: bool = False
+    # None = unobserved/legacy/non-stream; False = observed without the marker.
+    stream_done: bool | None = None          # literal SSE data: [DONE] only
+    stream_complete: bool | None = None      # [DONE] or Anthropic message_stop
     request: dict[str, Any] = Field(default_factory=dict)
     raw_response: dict[str, Any] | None = None
     response_headers: dict[str, str] = Field(default_factory=dict)
@@ -184,11 +199,19 @@ class RunSummary(BaseModel):
     started_at: float = 0.0
     finished_at: float = 0.0
     overall_status: CheckStatus = CheckStatus.INCONCLUSIVE
-    overall_score: float | None = None
+    conclusion: str = ""
+    coverage: dict[str, Any] = Field(default_factory=dict)
     checks: list[CheckResult] = Field(default_factory=list)
     requests_used: int = 0
     tokens_used: int = 0
     error: str | None = None
+    # Did the upstream answer at all? Populated by the engine's health tracker so
+    # an outage is not silently reported as "insufficient evidence".
+    upstream_health: dict[str, Any] = Field(default_factory=dict)
+    # Checks that cancelled themselves because their data source is absent
+    # (e.g. billing with no panel logs). They are excluded from coverage and
+    # from the result list; the reason is kept here for the report.
+    cancelled_checks: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------

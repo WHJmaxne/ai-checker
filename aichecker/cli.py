@@ -9,10 +9,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
+import tempfile
+from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
-from .config import load_config
+from .config import Config, load_config
 from .store import Store
 
 
@@ -25,13 +29,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="对单个端点运行检测")
     p_run.add_argument("--base-url", required=True)
-    p_run.add_argument("--key", default="")
+    p_run.add_argument("--key", default=os.environ.get("AICHECKER_API_KEY", ""),
+                       help="API key (or set AICHECKER_API_KEY to avoid shell history)")
     p_run.add_argument("--model", required=True)
     p_run.add_argument("--protocol", default="openai_chat",
                        choices=["openai_chat", "anthropic_messages"])
-    p_run.add_argument("--suite", default="", help="逗号分隔的检测项，缺省=全套")
+    p_run.add_argument("--suite", default="", help="逗号分隔的检测项，缺省=核心 6 项（指纹/注入/token/缓存/计费/能力）")
     p_run.add_argument("--declared-tier", default="")
-    p_run.add_argument("--max-requests", type=int, default=400)
+    p_run.add_argument("--max-requests", type=int, default=80)
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("--save-target", action="store_true")
 
@@ -70,25 +75,44 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "run":
         from .engine.runner import Engine
-        target_id = store.add_target(
-            name=f"cli:{args.model}", protocol=args.protocol, base_url=args.base_url,
-            api_key=args.key, model=args.model, declared_model=args.model,
-            declared_tier=args.declared_tier, enabled=True)
-        engine = Engine(cfg, store)
-        suite = [c.strip() for c in args.suite.split(",") if c.strip()] or None
+        temp_dir = None
+        run_cfg, run_store = cfg, store
+        if not args.save_target:
+            # One-off audits must not leave the upstream key in the user's
+            # persistent SQLite database. --save-target is the explicit opt-in.
+            temp_dir = tempfile.TemporaryDirectory(prefix="aichecker-cli-")
+            run_data = deepcopy(cfg.data)
+            storage = run_data.setdefault("storage", {})
+            storage["db_path"] = str(Path(temp_dir.name) / "audit.db")
+            storage["evidence_dir"] = str(Path(temp_dir.name) / "evidence")
+            run_cfg = Config(run_data)
+            run_cfg.ensure_dirs()
+            run_store = Store(run_cfg)
+        try:
+            target_id = run_store.add_target(
+                name=f"cli:{args.model}", protocol=args.protocol, base_url=args.base_url,
+                api_key=args.key, model=args.model, declared_model=args.model,
+                declared_tier=args.declared_tier, enabled=True)
+            engine = Engine(run_cfg, run_store)
+            suite = [c.strip() for c in args.suite.split(",") if c.strip()] or None
 
-        async def _run() -> dict[str, Any]:
-            run_id = await engine.run_and_wait(
-                target_id, suite, {"max_requests": args.max_requests},
-                timeout_s=7200)
-            payload = {
-                "run": store.get_run(run_id),
-                "results": store.list_results(run_id),
-                "findings": store.list_findings(run_id=run_id, limit=200),
-            }
-            return payload
+            async def _run() -> dict[str, Any]:
+                run_id = await engine.run_and_wait(
+                    target_id, suite, {"max_requests": args.max_requests},
+                    timeout_s=7200)
+                from .engine.reporting import public_run, public_result, public_report
+                results = run_store.list_results(run_id)
+                payload = {
+                    "run": public_run(run_store.get_run(run_id), results),
+                    "results": [public_result(result) for result in results],
+                    "findings": public_report(run_store.list_findings(run_id=run_id, limit=200)),
+                }
+                return payload
 
-        payload = asyncio.run(_run())
+            payload = asyncio.run(_run())
+        finally:
+            if temp_dir is not None:
+                temp_dir.cleanup()
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
         else:
@@ -97,10 +121,17 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(summary, str):
                 summary = json.loads(summary)
             print(f"\n运行 #{run.get('id')} 状态={run.get('status')} "
-                  f"结论={summary.get('overall_status')} 综合分={summary.get('overall_score')}")
+                  f"结论={summary.get('conclusion') or summary.get('overall_status')}")
             for result in payload["results"]:
-                print(f"  [{result['status']:12s}] {result['title']} "
-                      f"score={result['score']} — {result['summary'][:110]}")
+                display = result.get("display") or {}
+                value = display.get("value")
+                unit = display.get("unit") or ""
+                metric = "未测" if value is None else f"{'≈' if display.get('estimated') else ''}{value}{unit}"
+                print(f"  [{result['status']:12s}] {display.get('label') or result['title']} "
+                      f"{metric} — {display.get('detail') or result['summary'][:180]}")
+                for row in display.get("rows", []):
+                    item = row.get("value")
+                    print(f"      {row.get('label', '')}：{'未测' if item is None else item}{row.get('unit') or ''}")
             for finding in payload["findings"]:
                 print(f"  ! {finding['severity']:8s} {finding['title']}")
         if not args.save_target:
@@ -132,9 +163,15 @@ def main(argv: list[str] | None = None) -> int:
 
         async def _go():
             async with adapter:
-                return await create_targets_from_accounts(
+                report = await create_targets_from_accounts(
                     store, args.instance, adapter, model=args.model, limit=args.limit,
-                    run=args.run, engine=engine, suite=suite)
+                    run=False, engine=None, suite=suite)
+            if args.run and engine is not None:
+                report["run_ids"] = []
+                for item in report.get("created", []):
+                    run_id = await engine.run_and_wait(item["target_id"], suite, timeout_s=7200)
+                    report["run_ids"].append(run_id)
+            return report
 
         report = asyncio.run(_go())
         if args.json:
@@ -149,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             if report.get("hint"):
                 print("  ! " + report["hint"])
             if report.get("run_ids"):
-                print(f"  已启动运行: {report['run_ids']}（用 `targets`/Web 查看结果）")
+                print(f"  检测已结束: {report['run_ids']}（Web 查看分项结论与证据）")
         return 0
 
     if args.cmd == "targets":

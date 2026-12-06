@@ -1,131 +1,126 @@
-# aichecker — AI 上游渠道自动检测
+# aichecker — AI 接口检测台
 
-> 自动发现同机部署的 **new-api / one-api / sub2api** 面板，自动枚举渠道与账户，
-> 对上游渠道做**指纹、智力、掺水、注入、token/缓存、计费**六大类检测，
-> 输出可解释、可复现、可导出的证据链，并带 Web 界面。
+对你拥有或已获授权的 AI 上游接口做检测，报告优先展示**明确数值和一句话结论**，不再逐层展示原始证据字段。
 
-![checks](https://img.shields.io/badge/checks-11-blue) ![tests](https://img.shields.io/badge/tests-57%20passed-green) ![python](https://img.shields.io/badge/python-3.10%2B-blue)
+## 默认报告
 
----
+默认运行**核心 6 项**：`fingerprint,injection,token_audit,cache,billing,iq`（指纹、提示与 system prompt 注入、token 注入、缓存注入、隐藏计费、基础能力），请求上限 80 次。
 
-## 30 秒上手
+其余检测项（身份、掺水、一致性、协议取证、上下文完整性、工具、联网、知识、分档膨胀、思考、厂商专项、视觉）仍可从「进阶自定义检测」或 `full` 预设选用；不适用的专用检查会标记跳过。
 
-```bash
-python -m pip install -r requirements.txt
-python run.py --scan            # 自动发现同机面板并启动界面
-# → http://127.0.0.1:8787
-```
-
-```bash
-# 无面板也能用：直接对任意 OpenAI/Anthropic 兼容端点检测
-python -m aichecker.cli run --base-url http://127.0.0.1:3000 --key sk-xxx --model gpt-4o-mini
-```
-
-```bash
-# 同机有面板：直接读账户里的上游地址+key 去检测上游（不建面板 Key）
-python -m aichecker.cli upstreams --instance 1 --run --suite "fingerprint,iq,dilution,injection,token_audit"
-```
-
-## 它能查出什么
-
-| 能力 | 方法（要点） | 实测 |
+| 指标 | 展示方式 | 含义 |
 |---|---|---|
-| **渠道自动发现** | 端口扫描 + HTTP 指纹（`/api/status`、`/health`、`/api/v1/auth/me` 401 包体）+ 同机 SQLite/`.env`/compose/Docker 扫描 + sub2api `config.yaml` | 命中 mock new-api（conf 0.85）✅ |
-| **渠道/账户自动获取** | new-api（JWT/会话 + 渠道分页 + SQLite key），sub2api（`x-api-key`/JWT + `/admin/accounts` + PG `accounts.credentials`），DB 只读兜底 | 2 渠道入库 ✅ |
-| **账户直连检测** | 直读账户里的 **`base_url` + 上游 key**，直接检测上游渠道——不需要面板 Key/余额/合规确认 | 实测 run `fail/D`：critical 隐藏 Prompt + token 虚增 21.9% ✅ |
-| **指纹检测** | 41 条行为题库（身份正反向、特殊 token、能力地板、指令、语言、拒答、知识截止） | 身份矛盾被标记 ✅ |
-| **默写/身份一致性** | 7 话术 × 多语言；**逐字相同 = 硬编码/伪造** | 硬编码被标记 ✅ |
-| **智商检测** | 13 族 × 3 档运行时生成确定性题 + 19 条静态题；Wilson CI + SPRT；输出**实测档位** | 弱模型→FAIL ✅ |
-| **掺水/替换检测** | 能力地板 + **分词器净指纹**（tiktoken 精确）+ 强制选择分布（JS 散度 vs 基线）+ 温度采样/缓存转录 + logprob 伪造 + 历史漂移 | 掺水→FAIL ✅ |
-| **System Prompt 注入** | **输入 token 恒定偏移**（定量）、金丝雀系统提示、双系统互斥、用户内容逐字回显、提示词回读、品牌夹带 | 隐藏 380 token → CRITICAL ✅ |
-| **token/缓存注入** | 输入/输出虚增（本地精确复算）、恒定隐藏开销差分、流式一致性、**全新随机前缀的缓存造假**、缓存写入/读取自相矛盾、低于门槛收缓存费 | 虚增 21.9% / 假缓存 → FAIL ✅ |
-| **凭空高额扣费** | 面板日志**自证扣费**重建、应计费用对账、幽灵请求、失败仍计费、长上下文截断仍全量计费 | 3× 扣费 → CRITICAL ✅ |
-| **协议/加密取证** | Anthropic thinking **签名**（不可伪造）、`inference_geo`、限流头动态递减、ID 前缀、跨厂商响应头 | 签名命中 ✅ |
-| **推理链真实性** | reasoner→chat 降级检测（推理字段 + 陷阱题 + 难度-延迟相称性） | 降级被标记 ✅ |
-| **一致性与稳定性** | 重复成功率、`max_tokens`/`stop`/JSON 模式遵从、流式完整性、`/v1/models` | 通过 ✅ |
+| 行为指纹匹配率 | 例如 `100%` | 有效行为样本中符合预期的比例；不是精确型号真伪概率 |
+| 注入量估算 | 例如 `≈380 token` | 多档输入计量拟合出的固定附加量，可能包含协议封装和隐藏上下文 |
+| 输入 / 输出膨胀 | 例如 `+50%` | 上游报告用量相对本地计数的增幅，分别列出输入、输出；计数为估算时明确标注 |
+| 缓存注入率 | 正常为 `0%` | 可核验的超额缓存读取 / 同批有效轮次完整输入；正常命中和写入不计为注入，缺证据不填 0 |
+| 能力表现 | 例如 `92/100` | 九道生成式推理题的本次答题表现；显示正确、部分得分和缺项，不单独代表模型等级 |
+| 参考报告 | Chanshui 兼容字段 | `GET /api/runs/{id}/chanshui` 保留总分与分项分值；旧版 `/api/runs/{id}` 继续提供脱分、脱敏报告 |
 
-## 项目结构
+缓存注入率不是缓存命中率。OpenAI 的输入总量已含缓存部分；Anthropic 的完整输入需将非缓存输入、缓存读取和缓存创建相加。检测以此前已发送完整输入作为可复用前缀的保守上界，仅将超界读取计入分子；首轮公共前缀及重试后命中单独处理。`0%` 仅表示本次未观察到超额读取，不证明服务商内部缓存、分词总量或实际扣费。缺失字段或不完整轮次会显示“数据不足”，历史报告直接按保留证据重算，不改写原始记录。
 
-```
-aichecker/
-├── checks/       11 个检测项 + 判分器 + 统计工具 + 题目生成器 + 基线
-├── probes/       双协议客户端（OpenAI/Anthropic、SSE、TTFT）、tiktoken 计数、题库加载
-├── discovery/    端口/HTTP/文件/数据库/Docker/sub2api-config 发现
-├── adapters/     new-api（JWT/渠道/日志/options 计费）、sub2api（x-api-key/PG/usage_logs）、通用
-├── engine/       运行编排（预算/并发/超时/汇总）+ 定时调度
-├── web/          FastAPI + 原生 SPA（无构建依赖）
-└── banks/        指纹 / 档位 / 分布基线 / 静态智力题（YAML，可用户层覆盖）
-tests/            57 项测试（含同机免凭据审计路径）+ 可模拟 9 种造假的 mock 上游
-tools/demo_flow.py 全链路演示脚本
-docs/             6 份第三方深度分析 + 实施方案 + 架构 + 13 份流程文档
-```
+三种非通过状态含义不同，不要混看：
 
-## 文档索引
+- **未完成（error）**：上游没有返回可用响应（5xx、超时、鉴权失败、预算耗尽），本项没有结论；运行结论会写明具体原因。
+- **证据不足（inconclusive）**：上游有响应但缺少可判定字段（如未返回 usage / reasoning_tokens / 缓存计数）。
+- **检测到差异 / 发现异常（warn / fail）**：拿到了证据并完成判定。
 
-| 文档 | 内容 |
-|---|---|
-| [`docs/plans/00-总体实施方案.md`](docs/plans/00-总体实施方案.md) | 需求对齐表、检测矩阵、阶段计划、验收结果 |
-| [`docs/plans/01-系统架构.md`](docs/plans/01-系统架构.md) | 模块依赖、关键接口、数据流、扩展点 |
-| [`docs/flow/01-自动发现与同步.md`](docs/flow/01-自动发现与同步.md) | 三条发现通道、面板直读、适配器要点 |
-| [`docs/flow/02-指纹检测.md`](docs/flow/02-指纹检测.md) | 题库 schema、判定逻辑、校准方法 |
-| [`docs/flow/03-身份一致性.md`](docs/flow/03-身份一致性.md) | 7 话术、硬编码检测 |
-| [`docs/flow/04-智力检测.md`](docs/flow/04-智力检测.md) | 生成器 13 族、档位判定、样本量依据 |
-| [`docs/flow/05-掺水与替换检测.md`](docs/flow/05-掺水与替换检测.md) | 六路信号、基线采集、局限 |
-| [`docs/flow/06-注入与篡改检测.md`](docs/flow/06-注入与篡改检测.md) | 六大探针与阈值 |
-| [`docs/flow/07-token与缓存审计.md`](docs/flow/07-token与缓存审计.md) | 7 个子检测、随机前缀反证 |
-| [`docs/flow/08-计费对账与幽灵扣费.md`](docs/flow/08-计费对账与幽灵扣费.md) | 日志自证、应计重建、失败计费 |
-| [`docs/flow/09-协议取证·长上下文·推理链.md`](docs/flow/09-协议取证·长上下文·推理链.md) | 密码学级证据、三点针、推理链 |
-| [`docs/flow/10-一致性与稳定性.md`](docs/flow/10-一致性与稳定性.md) | 参数遵从与流式完整性 |
-| [`docs/flow/11-Web界面与API.md`](docs/flow/11-Web界面与API.md) | 页面与 31 条 API 路由、curl 示例 |
-| [`docs/flow/12-测试与验证.md`](docs/flow/12-测试与验证.md) | 9 种 mock 造假模式与断言矩阵 |
-| [`docs/flow/13-部署与运维.md`](docs/flow/13-部署与运维.md) | 同机部署、安全、成本、FAQ |
-| [`docs/flow/14-账户直连检测.md`](docs/flow/14-账户直连检测.md) | 从面板账户直读 base_url+key 检测上游（无需面板 Key） |
-| [`docs/analysis/00-汇总.md`](docs/analysis/00-汇总.md) | 6 份调研的采纳矩阵与许可说明 |
-| `docs/analysis/01..06` | hlwy-ai-checker / lm-detector / sub2api / new-api / 账号管理工具 / 检测技术 深度分析 |
+没有有效数据时显示“未测/无法估算”，不会将失败请求伪装成 0 注入或 100% 通过。能力分数不用于单独断言换模型。需要排查时可导出脱敏 JSON，页面只保留简短中文明细。
 
-## 快速验证（含造假复现）
+**无数据源的检查会被取消，而不是长期挂“未测”**：账单对账（隐藏计费）需要面板自己记录用量日志才能比对；目标为「上游直连」账号（探针直接请求上游，面板不经手）或面板窗口内日志为 0 条时，该项直接从本次结果与覆盖率中移除，并在运行结论里写明「已取消账单对账：…」。要比对账单请对经由面板渠道转发的目标运行本项。
+
+## 重试与上游看门狗
+
+- 瞬时故障（5xx、429、超时、网络抖动）每个探针默认重试 2 次，指数退避并遵守 `Retry-After`；每次尝试都会写进证据账本并计入请求预算。
+- 连续 6 个「探针」不可用（或 3 次鉴权失败）才触发看门狗——一个探针重试多次只算 1 次失败，短暂抖动不会因为重试次数把看门狗顶穿。触发后先发恢复探针确认（默认 2 次，5s/10s 退避）：**上游已恢复则本次运行继续跑完**，仍不可用才提前结束、在运行结论里写明原因并把剩余检测项标记「未执行」。
+- 恢复次数与恢复探针总量都有上限（`upstream_max_recoveries`，整轮最多 8 个探针），真故障不会把预算花在反复试探上；凭据被拒（401/403）不做恢复探测。
+- 出口代理（`HTTP(S)_PROXY`）如果整体拒绝建连（例如 Clash/v2ray 挂掉时报 `SSL: UNEXPECTED_EOF_WHILE_READING`），或持续返回网关错误（502/503/504）而直连可达，会**自动绕过代理并沿用直连跑完本轮**，运行记录里标注 `proxy_fallback_used`；直连同样不可用时按冷却时间停止再试，置 `engine.proxy_fallback_direct: false` 可强制走代理。
+- 可用 `engine.retries`、`engine.retry_backoff_s`、`engine.abort_after_upstream_failures`、`engine.abort_after_auth_failures`、`engine.upstream_recovery_attempts`、`engine.upstream_recovery_wait_s` 调整；`retries: 0` 表示不重试，`upstream_recovery_attempts: 0` 表示关闭恢复探测、触发即终止。
+
+## 快速开始
 
 ```bash
-# 终端 A：起一个"带注入+虚增"的假中转（同时也是假面板）
-python tests/mock_upstream.py --port 9099 --mode inject
-# 终端 B：
-python run.py --port 8787
-# 终端 C：
-python tools/demo_flow.py --server http://127.0.0.1:8787 --mock-port 9099
+python -m pip install -e ".[dev,tokens]"
+python run.py
+# http://127.0.0.1:8787
 ```
 
-实测输出：`结论=fail 等级=D`，并给出
-`critical 检测到隐藏 System Prompt（+380 token）`、`high 输入 token 虚增 21.9%`、
-`high 系统提示词未生效`、`high 身份回答逐字相同` 等 7 条发现。
+创建目标：填写地址、模型和 API Key，点击核心检测（也可在弹窗里切换到「计费巡检」4 项或「全量检测」20 项）。家族、旧扩展检查档位和请求头放在高级设置。
 
-其他模式：`dilute 掺水 / inflate 虚增 / cache_fake 缓存造假 / identity_mismatch 身份不符 /
-cached_answers 响应缓存 / truncate 静默截断 / chat_only 推理降级 / billing_inflate 计费虚高`。
-全部 11 种模式（含 healthy 基线与 user_scope 面板保真模式）的断言由 `python -m pytest tests/ -q` 覆盖：57 passed。
-
-## 配置要点（`config.yaml`，亦可在界面编辑）
-
-```yaml
-adapters:
-  preference: db_first          # 只读数据库优先（默认）| api_first：接口优先、失败回落 DB
-checks:
-  iq:       {enabled: true, weight: 1.2}
-  dilution: {enabled: true, weight: 1.5}
-  injection:{enabled: true, weight: 1.4}
-  token_audit: {enabled: true, weight: 1.3}
-  billing:  {enabled: true, weight: 1.2}
-thresholds:
-  token_delta_tolerance: 0.12   # token 计数容差
-  iq_ratio_warn: 0.85           # 掺水警告阈值
-  iq_ratio_fail: 0.6
-engine:
-  max_requests_per_run: 400     # 成本硬上限
-discovery:
-  candidate_ports: [3000, 3001, 8080, 8000, 8081, ...]
+```bash
+# 一次性运行默认 6 项；使用环境变量避免把密钥放进命令行参数
+export AICHECKER_API_KEY='sk-xxx'
+python -m aichecker.cli run --base-url https://api.example.com/v1 --model gpt-4o-mini --json
+# 按需选择扩展项目
+python -m aichecker.cli run --base-url https://api.example.com/v1 --model gpt-4o-mini --suite injection,token_audit,context_integrity --max-requests 120
 ```
 
-## 安全与合规
+CLI 单次运行默认用临时数据库，结束后删除；只有显式传 `--save-target` 才把目标和密钥保存在本地数据库。探测会产生真实上游请求及费用。
 
-* 面板数据库**只读**打开；对面板不做任何写操作；API 输出全程脱敏。
-* 仅用于**你拥有或已获授权**的渠道；探针为普通 API 调用，会产生真实费用。
-* 建议 `server.api_token` + 仅监听 `127.0.0.1`；凭据以本机明文存储，请限制 `data/` 权限。
-* 第三方项目仅作方法参考，未复制代码；各自许可见 `docs/analysis/00-汇总.md` §4。
+## 实例自动发现
+
+支持同机 **new-api、one-api、sub2api**。默认扫描配置中的候选端口，结合公开 HTTP 指纹和可读的本地数据库/配置识别。仅返回普通 HTML 的 200 响应不会被认作 new-api；回环及私网地址的 HTTP 指纹请求不经过出网代理。
+
+Docker 在 Linux/WSL 使用 `network_mode: host`，才可直接探测宿主机的 `127.0.0.1:3000/3001/8080`。桥接网络需将 `discovery.scan_hosts` 配置为可达宿主机地址，容器内 localhost 不等于宿主机。
+
+```bash
+python run.py --scan
+python -m aichecker.cli scan --json
+```
+
+自动发现只访问面板公开接口；账户同步和只读数据库读取沿用原有配置。目标新增、编辑、删除、筛选、批量启停、定时检测和历史报告保留。
+
+## API
+
+- `GET /api/v1` 与 `GET /api/v1/openapi.json`：Chanshui 风格异步审计元数据和精简 OpenAPI。
+- `GET /api/seal`：获取进程级 RSA-OAEP-256 + AES-256-GCM 请求封装公钥。
+- `POST /api/v1/audits`：提交审计（支持参考加密 envelope 或 JSON；1 IP/分钟，提交后立即返回 202）。
+- `GET /api/v1/audits/{id}`：轮询内存任务及 `probes` / `verdict` 报告；24 小时到期或服务重启即丢弃。
+- `GET /api/checks`：检查目录与核心 6 项默认套件。
+- `GET /api/presets`：预设（核心 6 项 / 计费巡检 4 项 / 快速旧版 / 全量 20 项）与请求预算。
+- `POST /api/targets/{id}/run`：省略 `suite` 或传 `{"preset":"core"}` 使用默认检测，`{"preset":"cost-patrol"}` 只跑与加价相关的四项。
+- `GET /api/runs/{id}`：现有脱分报告，每项含 `display` 数值卡片与 `summary.cards`。
+- `GET /api/runs/{id}/chanshui`：将历史结果投影为 Chanshui 风格 `probes` / `verdict`，包括分项和归一化总分；`expires_at` 为 `null`，保留期限由本地存储策略决定。
+- `POST /api/runs/{id}/cancel`：取消并保留已完成结果。
+- `GET /api/runs/{id}/export`：数值报告及脱敏诊断数据。
+
+单次 `/api/v1/audits` 的审计数据写入独立临时数据库，完成后删除；只将脱敏结果留在进程内存 24 小时。目标地址必须解析到公网 IP，并将每次连接固定到已校验 IP，阻止 HTTP 重定向，减少 DNS rebinding 和本地/私网 SSRF 风险。加密 envelope 与 API Key 不能代替 HTTPS；API 计数器当前为进程内存计数，服务重启会清零。
+
+## Docker 升级与验证
+
+部署编排见 [deploy/docker-compose.yml](deploy/docker-compose.yml)，面板示例见 [deploy/panels/docker-compose.yml](deploy/panels/docker-compose.yml)。其中本机代理地址和端口需按实际环境调整；包含凭据的本地部署记录不随源码分发。
+
+```bash
+# WSL 内，从项目根目录运行
+# 先备份，BACKUP 必须是尚不存在的目录
+BACKUP=/app/data/backups/upgrade-$(date +%Y%m%d-%H%M%S)
+docker exec aichecker python tools/deployment_check.py --backup "$BACKUP"
+docker compose -f deploy/docker-compose.yml build
+docker compose -f deploy/docker-compose.yml up -d --no-build
+# 将路径换成上一步实际返回的 manifest
+docker exec aichecker python tools/deployment_check.py --verify "$BACKUP/manifest.json" --scan --expect-numeric
+```
+
+首次升级旧镜像时它没有新验收脚本，可用 `docker exec -i aichecker python - --backup "$BACKUP" < tools/deployment_check.py`。备份包含 SQLite 一致性快照和配置，保存在本机 data 挂载中，勿公开。升级不删除数据卷，不改变目标启停或面板容器。镜像健康检查使用本机鉴权配置，不输出密钥。
+
+## 测试与隔离预览
+
+```bash
+python -m pytest -q
+node --check aichecker/web/static/app.js
+python tools/ui_preview.py --port 8788 --mock-port 9099
+# 多页样例（临时数据库，不发真实上游请求）
+python tools/ui_preview.py --port 8788 --mock-port 9099 --pagination-fixtures 45
+```
+
+预览使用临时数据库和本地模拟上游，不读取真实配置；测试不替代真实模型指纹校准。注入探针覆盖直接覆盖、伪造角色、文档/工具文本模拟、编码、多轮、系统金丝雀、回显与推广夹带，以及 system prompt 专项（忠诚度探针 + 双随机系统提示下的泄露交叉比对，只把「两次相同且本端从未发送」的文本判为上游注入）；缓存注入项使用本轮随机共享前缀核验读取计量是否超出可复用范围，正常命中不算注入，公共前缀与重试不明的情况不直接判造假；工具检查只验证结构化调用与回合续接，不会执行外部工具；视觉项发送本地生成图表，不能代表所有图像格式和真实视觉任务。
+
+本项目参考并兼容 [kiss-kedaya/chanshui](https://github.com/kiss-kedaya/chanshui) 的公开检查目录、探针行为与报告词汇；检测逻辑独立编写。数值指纹银行随 Chanshui 生成数据一并分发，其元数据来源为 `Ikaleio/lm-detector`；两者的 MIT 许可文本随包保存在 `THIRD_PARTY_LICENSES/`。指纹和厂商兼容探针均是统计/行为启发式，不能单独证明模型身份或接口官方性。
+
+本实现对齐公开检测项、主要探针族、典型结果结构和计分权重，但不是逐字节/逐运行一致的 fork：IQ 使用 Python RNG 与独立措辞，题目生成/答案 judge 按源逻辑移植而非 Go 随机序列；视觉图表尺寸与 OHLC 任务对齐，但绘图字体/像素不保证一致；SSE 只保留有界、脱敏的结构化证据，不能复放原始线缆；Kimi 的部分流式工具 delta 与 `max_tokens`→`max_completion_tokens` fallback 尚未完整移植；OpenAPI 文档为精简子集，协议 auto 目前只在 Anthropic Messages 与 OpenAI Chat 间选择。公共审计计数是内存计数，重启会清零，不等同参考服务的持久 aggregate counter。真实目标曾因容量错误出现 IQ 空响应，故总分/答题表现需要在上游稳定时复测；上线前仍需做目标环境压力、反向代理/TLS、日志保密与长时任务监控验收。
+
+
+
+## 安全
+
+默认只监听回环地址；对外使用前配置 `server.api_token`、HTTPS 和访问控制。凭据在本机 SQLite/配置中保存，限制 data 和备份权限。导出有脱敏，但分享前仍应复核上游返回内容。`docs/` 中旧评分/无评分方案均为历史资料，以当前实现和本文为准。

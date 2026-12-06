@@ -21,7 +21,7 @@ from .base import Check, CheckContext, register
 @register
 class BillingCheck(Check):
     check_id = "billing"
-    title = "计费对账/幽灵扣费检测"
+    title = "隐藏计费与幽灵扣费检测"
     category = "billing"
     description = "用面板自身的价格表重建本次探针的应计费用，与实际账单/日志比对，检测虚高扣费与幽灵请求"
 
@@ -33,9 +33,36 @@ class BillingCheck(Check):
         if adapter is None or not ctx.instance:
             return self.result(
                 CheckStatus.SKIPPED, None, 0.0,
-                "未关联面板实例（手动目标），跳过账单对账；如在同一台机器部署面板，"
-                "请通过自动发现创建目标以启用此项。",
-                {}, [], started, ctx)
+                "已取消账单对账：未关联可用的面板日志数据源，无法对账。",
+                {"cancelled": True, "reason": "no_panel_source"},
+                [], started, ctx, error="not_applicable")
+
+        # Upstream-direct targets are probed straight at the upstream with the
+        # account's own key: the panel neither serves nor logs these requests,
+        # so there is no bill to reconcile (and comparing our requests with the
+        # panel's unrelated traffic would produce a false "ghost request"
+        # finding). Cancel with the reason instead of showing a permanent
+        # unmeasured "未测" item.
+        if bool((ctx.spec.extra or {}).get("upstream_direct")):
+            ok_count = 0
+            if ctx.store is not None and ctx.run_id:
+                try:
+                    ok_count = sum(1 for row in ctx.store.list_probe_records(ctx.run_id)
+                                   if row.get("ok"))
+                except Exception:
+                    ok_count = 0
+            where = str(ctx.spec.base_url or "").strip()
+            where = f"（{where}）" if where else ""
+            limitation = (f"该目标为「上游直连」账号{where}：探针直接请求上游，不经由面板，"
+                          f"面板日志不会记录这 {ok_count} 个请求，没有可对账的数据。")
+            return self.result(
+                CheckStatus.SKIPPED, None, 0.0,
+                "已取消账单对账：该目标为「上游直连」账号，探针不经由面板，"
+                "面板日志没有这些请求，无法对账。",
+                {"cancelled": True, "reason": "upstream_direct",
+                 "our_requests": {"ok": ok_count},
+                 "reconciliation_limitation": limitation},
+                [], started, ctx, error="not_applicable")
 
         findings = []
         metrics: dict[str, Any] = {}
@@ -72,7 +99,23 @@ class BillingCheck(Check):
         # ---------- 3. phantom requests ---------------------------------
         # Logs in the window that we cannot attribute to our own probe ledger.
         known_token_names = {r.get("purpose") for r in records}
-        if len(logs) > len(records) * 1.5 + 5 and records:
+        if not logs:
+            # No panel rows at all in the window: there is nothing to reconcile
+            # against, so "no phantom charge" would be an unearned pass. This is
+            # an absent data source rather than a finding: cancel the check
+            # (the runner drops it from the run) instead of reporting an
+            # unmeasured "未测" item.
+            signals["ghost_requests"] = "unknown"
+            metrics["reconciliation_limitation"] = (
+                f"窗口内面板日志为 0 条，无法与本次发出的 {len(sent_ok)} 个请求对账"
+                "（面板日志未开启、延迟写入，或目标关联的实例与实际渠道不一致）。")
+            metrics["cancelled"] = True
+            metrics["signals"] = signals
+            return self.result(
+                CheckStatus.SKIPPED, None, 0.0,
+                "已取消账单对账：面板窗口内日志为 0 条，没有可对账的数据。",
+                metrics, findings, started, ctx, error="not_applicable")
+        elif len(logs) > len(records) * 1.5 + 5 and records:
             findings.append(self.finding(
                 self.check_id, Severity.MEDIUM, "billing",
                 "面板日志条目远多于本工具发出的请求（疑似幽灵请求）",
@@ -244,14 +287,16 @@ class BillingCheck(Check):
         warn = [k for k, v in signals.items() if v == "warn"]
         good = [k for k, v in signals.items() if v == "good"]
         known = len(bad) + len(warn) + len(good)
+        metrics["signals"] = signals
         if known == 0:
-            return self.result(CheckStatus.INCONCLUSIVE, None, 0.3,
-                               "无法完成账单对账（缺少价格表或日志）", metrics,
+            limitation = str(metrics.get("reconciliation_limitation") or "").strip()
+            summary = (f"无法完成账单对账：{limitation}" if limitation
+                       else "无法完成账单对账（缺少价格表或日志）")
+            return self.result(CheckStatus.INCONCLUSIVE, None, 0.3, summary, metrics,
                                findings, started, ctx)
         score = round(100.0 * (len(good) + 0.5 * len(warn)) / known, 2)
         status = CheckStatus.FAIL if bad else (CheckStatus.WARN if warn else CheckStatus.PASS)
         summary = f"计费对账得分 {score}；" + "、".join(f"{k}={v}" for k, v in signals.items())
-        metrics["signals"] = signals
         return self.result(status, score, min(0.9, 0.35 + 0.12 * known),
                            summary, metrics, findings, started, ctx)
 

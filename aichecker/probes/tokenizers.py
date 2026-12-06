@@ -120,6 +120,10 @@ def count_or_estimate(model: str, text: str) -> tuple[int, str]:
     exact = count_tokens(model, text)
     if exact is not None:
         return exact, "exact"
+    if family_of(model) == "deepseek":
+        # Chanshui's MIT-licensed public checker uses this coarse character
+        # conversion as a reference; it is not a substitute for a tokenizer.
+        return estimate_tokens(text, cjk_weight=0.6, latin_divisor=1 / 0.3), "estimate"
     return estimate_tokens(text), "estimate"
 
 

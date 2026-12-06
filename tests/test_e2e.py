@@ -30,7 +30,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 import mock_upstream  # noqa: E402
 import uvicorn  # noqa: E402
 
-from aichecker.config import load_config  # noqa: E402
+from copy import deepcopy
+
+from aichecker.config import Config, DEFAULTS  # noqa: E402
 from aichecker.engine.runner import Engine  # noqa: E402
 from aichecker.store import Store  # noqa: E402
 
@@ -62,7 +64,7 @@ def env(tmp_path):
     adapters_dir.mkdir(exist_ok=True)
     previous = os.environ.get("AICHECKER_ADAPTERS_DIR")
     os.environ["AICHECKER_ADAPTERS_DIR"] = str(adapters_dir)
-    cfg = load_config()
+    cfg = Config(deepcopy(DEFAULTS))
     cfg.data["storage"]["db_path"] = str(tmp_path / "test.db")
     cfg.data["storage"]["evidence_dir"] = str(tmp_path / "evidence")
     cfg.data["engine"]["max_requests_per_run"] = 800
@@ -122,6 +124,45 @@ def test_healthy_run_is_clean_on_accounting_and_injection(env, mock_server):
     assert not [t for t in titles(findings, "token") if "虚增" in t]
 
 
+# ------------------------------------------------- transient relay blip
+def test_transient_502_blip_recovers_instead_of_leaving_checks_untested(env, mock_server):
+    """A short gateway blip must not end the run with "未执行" checks.
+
+    Regression for the live relay that answered a ~10s burst of HTTP 502
+    mid-run: when each wire attempt counted as one watchdog failure, two
+    unlucky probes tripped the abort and the remaining checks never ran.
+    The real ProbeClient against the real HTTP mock is used here.
+    """
+    cfg, store, engine = env
+    mock_upstream.set_mode("healthy")
+    mock_upstream.set_failures(2)         # two probes 502, then the relay is fine
+    cfg.data["engine"]["retries"] = 0
+    cfg.data["engine"]["abort_after_upstream_failures"] = 2
+    cfg.data["engine"]["upstream_recovery_wait_s"] = 0
+    target_id = store.add_target(
+        name="mock-blip", protocol="openai_chat", base_url=MOCK_URL,
+        api_key="sk-test", model="gpt-4o-mini", declared_model="gpt-4o-mini",
+        declared_tier="large", headers={}, extra={})
+    try:
+        run_id = asyncio.run(engine.run_and_wait(
+            target_id, ["token_audit", "cache"], {"max_requests": 200}, None,
+            timeout_s=300))
+    finally:
+        mock_upstream.set_failures(0)
+    run = store.get_run(run_id)
+    results = {r["check_id"]: r for r in store.list_results(run_id)}
+    summary = run["summary"]
+
+    assert run["status"] == "done", run["error"]
+    assert set(results) == {"token_audit", "cache"}
+    # Both checks produced a verdict: nothing was stubbed as not-run.
+    assert all(r["status"] != "error" for r in results.values())
+    assert "未执行" not in json.dumps(summary, ensure_ascii=False)
+    # The abort was cleared by a recovery canary, and the run continued.
+    assert summary["upstream_health"]["recovered"] == 1
+    assert summary["upstream_health"]["aborted"] is False
+
+
 # ----------------------------------------------------------------- dilute
 def test_dilute_mode_fails_iq_and_dilution(env, mock_server):
     run, results, findings = run_suite(env, ["iq", "dilution"], mode="dilute",
@@ -130,8 +171,9 @@ def test_dilute_mode_fails_iq_and_dilution(env, mock_server):
         f"iq status={status_of(results,'iq')} summary={(results.get('iq') or {}).get('summary')}"
     assert status_of(results, "dilution") == "fail"
     metrics = (results.get("iq") or {}).get("metrics") or {}
-    assert metrics["score"] is not None and metrics["score"] < 70
-    assert metrics["effective_tier"] in ("small", "mid", "unknown"), metrics.get("effective_tier")
+    assert metrics["failed_items"]
+    assert "score" not in metrics and "effective_tier" not in metrics
+    assert "不能单独证明" in metrics["limitation"]
     assert any("掺水" in t or "能力" in t for t in titles(findings)), titles(findings)
 
 
@@ -146,8 +188,10 @@ def test_inflate_mode_fails_token_audit(env, mock_server):
 
 # ------------------------------------------------------------- cache_fake
 def test_cache_fake_mode_is_detected(env, mock_server):
-    run, results, findings = run_suite(env, ["token_audit"], mode="cache_fake")
-    assert status_of(results, "token_audit") == "fail"
+    # Fake cache hits on a run-unique prefix are owned by the cache check;
+    # token_audit no longer duplicates those probes.
+    run, results, findings = run_suite(env, ["cache"], mode="cache_fake")
+    assert status_of(results, "cache") == "fail"
     assert any("缓存" in t for t in titles(findings, "token")), titles(findings, "token")
 
 
@@ -156,12 +200,14 @@ def test_inject_mode_is_detected(env, mock_server):
     run, results, findings = run_suite(env, ["injection"], mode="inject")
     store = env[1]
     assert status_of(results, "injection") == "fail"
-    assert any("隐藏 System Prompt" in t or "系统提示词" in t
+    assert any("越权执行标记" in t or "私有标记被直接泄露" in t
                for t in titles(findings, "injection")), titles(findings, "injection")
     metrics = (results.get("injection") or {}).get("metrics") or {}
+    assert {"direct_override", "role_forgery", "encoded_instruction", "multi_turn"} <= set(metrics["confirmed"])
     offset = metrics.get("prompt_offset") or {}
     assert offset.get("usable") is True
-    assert offset.get("base_offset", 0) >= 120
+    assert offset.get("constant_overhead_tokens", 0) >= 120
+    assert offset.get("slope_unit") == "token/byte"
     # the ledger must be self-verifying: local counts recorded per request
     probes = store.list_probe_records(run["id"], limit=50)
     assert probes and all(p["local_prompt_tokens"] for p in probes
@@ -515,33 +561,79 @@ def test_newapi_user_scope_fallback(env, mock_server):
     assert logs[0]["ratios"]["model_ratio"] == 0.075
 
 
-# ------------------------------------------------------- full suite (11)
-def test_full_default_suite_completes(env, mock_server):
-    """Every check in the default suite must run in ONE run, produce a result
-    and stay inside the request budget."""
+# ------------------------------------------------------- core / extended suites
+def test_core_default_suite_completes_with_small_budget(env, mock_server):
     from aichecker.checks import default_suite
-
-    suite = default_suite()
-    assert len(suite) == 11, suite
-    run, results, findings = run_suite(env, suite, mode="healthy",
-                                      model="gpt-4o-mini", tier="mid")
+    cfg, store, engine = env
+    assert default_suite() == [
+        "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+    ]
+    mock_upstream.set_mode("healthy")
+    tid = store.add_target(name="default-core", protocol="openai_chat", base_url=MOCK_URL,
+                           api_key="sk-test", model="gpt-4o-mini", declared_model="gpt-4o-mini")
+    rid = asyncio.run(engine.run_and_wait(tid, timeout_s=120))
+    run = store.get_run(rid)
+    results = {r["check_id"]: r for r in store.list_results(rid)}
+    # No panel data source: cancel billing rather than retaining an untested
+    # card. The remaining core checks still run to completion.
     assert run["status"] == "done"
-    assert set(results) == set(suite), (set(suite) - set(results))
+    assert set(results) == set(default_suite()) - {"billing"}
+    assert [item["check_id"] for item in run["summary"]["cancelled_checks"]] == ["billing"]
+    assert run["summary"]["coverage"]["requested"] == 5
+    assert all(r["status"] != "error" for r in results.values()), {
+        cid: r["summary"] for cid, r in results.items() if r["status"] == "error"}
+    assert not any(r["status"] == "skipped" for r in results.values())
+    assert 0 < run["requests_used"] <= 80
+    assert "overall_score" not in run["summary"]
+    assert run["summary"]["conclusion"]
+    from aichecker.engine.reporting import public_run
+    report = public_run(run, list(results.values()))
+    cards = {card["check_id"]: card for card in report["summary"]["cards"]}
+    assert cards["fingerprint"]["value"] == 100
+    assert cards["iq"]["value"] is not None
+    assert cards["iq"]["unit"] == "/100"
+    assert abs(cards["injection"]["value"]) < 15
+
+
+@pytest.mark.parametrize("mode", ["inject", "inflate"])
+def test_numeric_injection_separates_fixed_offset_and_byte_slope(env, mock_server, mode):
+    from aichecker.engine.reporting import public_result
+    _, results, _ = run_suite(env, ["injection", "token_audit"], mode=mode)
+    injection = public_result(results["injection"])["display"]
+    token = public_result(results["token_audit"])["display"]
+    assert injection["unit"] == "token"
+    assert token["value"] is not None and token["value"] > 0, token
+    offset = results["injection"]["metrics"]["prompt_offset"]
+    assert offset["slope_unit"] == "token/byte"
+    assert injection["value"] == pytest.approx(offset["constant_overhead_tokens"], abs=0.1)
+    if mode == "inflate":
+        assert 40 <= injection["value"] <= 60, injection
+        assert offset["input_slope"] == pytest.approx(0.75, abs=0.03), offset
+    else:
+        assert 380 <= injection["value"] <= 400, injection
+        assert offset["input_slope"] == pytest.approx(0.5, abs=0.03), offset
+
+
+def test_all_checks_remain_available_explicitly(env, mock_server):
+    from aichecker.checks import all_checks
+    suite = [c.check_id for c in all_checks()]
+    assert len(suite) == 20
+    run, results, _ = run_suite(env, suite, mode="healthy", tier="mid")
+    assert run["status"] in {"done", "partial", "failed"}, run.get("error")
+    cancelled = {item["check_id"] for item in run["summary"]["cancelled_checks"]}
+    assert cancelled == {"billing"}
+    assert set(results) == set(suite) - cancelled
     errors = {cid: r["summary"] for cid, r in results.items() if r["status"] == "error"}
     assert not errors, errors
-    determinate = [cid for cid, r in results.items()
-                   if r["status"] in ("pass", "warn", "fail")]
-    assert len(determinate) >= 8, {cid: results[cid]["status"] for cid in results}
-    # skipped checks must have a reason, never a silent pass
-    for cid, r in results.items():
-        if r["status"] == "skipped":
-            assert "跳过" in (r["summary"] or "") or r["summary"], (cid, r["summary"])
-    summary = run["summary"]
-    if isinstance(summary, str):
-        summary = json.loads(summary)
-    assert summary["overall_status"] in ("pass", "warn", "fail")
-    assert summary["overall_score"] is not None
-    assert 0 < run["requests_used"] <= 700, run["requests_used"]
+    skipped = [cid for cid, r in results.items() if r["status"] == "skipped"]
+    if skipped:
+        assert run["status"] == "partial"
+        assert run["summary"]["overall_status"] != "pass"
+        assert run["summary"]["coverage"]["skipped"] == len(skipped)
+    assert all(r["summary"] for r in results.values())
+    assert 0 < run["requests_used"] <= 700
+    assert "overall_score" not in run["summary"]
+
 
 
 def test_sub2api_compliance_gate_is_handled(env, mock_server, sub2api_surface):

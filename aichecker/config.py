@@ -57,10 +57,32 @@ DEFAULTS: dict[str, Any] = {
         "max_concurrency": 4,
         "request_timeout_s": 120,
         "stream_timeout_s": 180,
-        "retries": 1,
+        # Extra attempts per probe on transient failures (5xx / 429 / timeout /
+        # network). Each attempt is recorded and counted against the budget.
+        "retries": 2,
         "retry_backoff_s": 1.5,
+        # Run watchdog: stop early instead of burning the whole budget on a dead
+        # relay or a rejected key. Remaining checks are reported as not-run.
+        # The streak counts *probes* (each already retried) rather than wire
+        # attempts, so one hiccuping probe cannot end a run by itself.
+        "abort_after_upstream_failures": 6,
+        "abort_after_auth_failures": 3,
+        # After a trip, first send bounded canary probes before declaring the
+        # relay dead: a gateway/proxy 502 usually clears within seconds, and a
+        # recovered upstream lets the interrupted check and the remaining
+        # checks continue instead of being reported as "未执行".
+        "upstream_recovery_attempts": 2,
+        "upstream_recovery_wait_s": 5.0,
+        "upstream_max_recoveries": 3,
+        # When an environment proxy (HTTP(S)_PROXY) rejects the tunnel or keeps
+        # answering gateway errors while the relay is reachable directly,
+        # bypass the proxy for the rest of the run. Set false to require it.
+        "proxy_fallback_direct": True,
+        # Cooldown after a direct bypass attempt also failed, so a genuine
+        # outage does not pay a doomed direct connection on every probe.
+        "proxy_direct_retry_cooldown_s": 180.0,
         # Per-run hard cap on upstream requests (safety against runaway cost).
-        "max_requests_per_run": 400,
+        "max_requests_per_run": 80,
         "max_tokens_per_run": 400000,
         "store_raw_evidence": True,
         "evidence_excerpt_chars": 4000,
@@ -81,19 +103,35 @@ DEFAULTS: dict[str, Any] = {
         "interval_minutes": 60,
     },
     "checks": {
-        # Toggle and weight each check family. Weights feed the overall verdict.
-        "fingerprint": {"enabled": True, "weight": 1.0},
-        "identity": {"enabled": True, "weight": 0.6},
-        "iq": {"enabled": True, "weight": 1.2},
-        "dilution": {"enabled": True, "weight": 1.5},
-        "injection": {"enabled": True, "weight": 1.4},
-        "token_audit": {"enabled": True, "weight": 1.3},
-        "billing": {"enabled": True, "weight": 1.2},
-        "consistency": {"enabled": True, "weight": 0.8},
-        # research-driven additions
-        "protocol_attestation": {"enabled": True, "weight": 1.3},
-        "context_integrity": {"enabled": True, "weight": 1.1},
-        "reasoning": {"enabled": True, "weight": 1.0},
+        # Per-check switches. `enabled: false` removes the check from default
+        # runs and reports it as skipped when explicitly requested.
+        # Core suite: 指纹 / 注入 / token / 缓存 / 计费 / 能力.
+        "fingerprint": {"enabled": True},
+        "injection": {"enabled": True, "system_prompt_probe": True},
+        "token_audit": {
+            "enabled": True,
+            # Cache read/write continuity is owned by the `cache` check; turn
+            # this on to duplicate those probes inside token_audit as well.
+            "cache_probe": False,
+        },
+        "cache": {"enabled": True},
+        "billing": {"enabled": True},
+        "iq": {"enabled": True},
+        # Extended suite (opt-in via the `full` preset or an explicit suite).
+        "identity": {"enabled": True},
+        "dilution": {"enabled": True},
+        "consistency": {"enabled": True},
+        "protocol_attestation": {"enabled": True},
+        "context_integrity": {"enabled": True},
+        "reasoning": {"enabled": True},
+        "tools": {"enabled": True},
+        "web": {"enabled": True},
+        "knowledge": {"enabled": True},
+        "token_inflation": {"enabled": True},
+        "thinking": {"enabled": True},
+        "deepseek_official": {"enabled": True},
+        "kimi_kvv": {"enabled": True},
+        "vision": {"enabled": True},
     },
     "thresholds": {
         # Token accounting tolerance (fraction of local token count).

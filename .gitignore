@@ -56,6 +56,9 @@ env/
 !.env.example
 config.yaml
 config.local.yaml
+# Machine-specific deployment records contain local panel credentials.
+/deploy/README.md
+/deploy/panels/import_accounts.py
 *.pem
 *.key
 *.p12
@@ -69,3 +72,5 @@ config.local.yaml
 .DS_Store
 Thumbs.db
 desktop.ini
+.zcode/
+/nul

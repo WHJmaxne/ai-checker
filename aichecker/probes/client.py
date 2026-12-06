@@ -9,14 +9,93 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
 from ..models import ProbeRequest, ProbeResponse, Protocol, TargetSpec, Usage
 
 Recorder = Callable[[dict[str, Any]], None]
+
+# Upstream failures a retry can plausibly fix: rate limiting, gateway hiccups and
+# provider-side 5xx. 4xx verdicts (401/403/400/413/...) are never retried because
+# the request itself would have to change to succeed.
+TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504,
+                                     520, 522, 524, 529})
+_AUTH_HTTP_STATUSES = frozenset({401, 403})
+# Cap a honored Retry-After so one slow upstream cannot stall a whole run.
+RETRY_AFTER_CAP_S = 10.0
+
+
+def is_transient_failure(resp: "ProbeResponse") -> bool:
+    """True when the failure is transport-shaped and worth another attempt."""
+    if resp.ok or resp.error_kind == "budget":
+        return False
+    if resp.error_kind in ("timeout", "network"):
+        return True
+    if resp.error_kind == "http_error":
+        return resp.http_status in TRANSIENT_HTTP_STATUSES
+    return False
+
+
+def is_auth_failure(resp: "ProbeResponse") -> bool:
+    """True for credential rejections; retrying cannot help."""
+    return (not resp.ok and resp.error_kind == "http_error"
+            and resp.http_status in _AUTH_HTTP_STATUSES)
+
+
+def retry_after_seconds(resp: "ProbeResponse") -> float | None:
+    """Parse a bounded Retry-After header (seconds form only)."""
+    raw = (resp.response_headers or {}).get("retry-after")
+    if not raw:
+        return None
+    try:
+        return min(RETRY_AFTER_CAP_S, max(0.0, float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return None
+
+
+def describe_failure(resp: "ProbeResponse") -> str:
+    """Short human-readable cause for a failed probe (used in reports)."""
+    if resp.ok:
+        return "ok"
+    if resp.http_status:
+        detail = (resp.error or "").strip().splitlines()[0][:120]
+        return f"HTTP {resp.http_status}" + (f" {detail}" if detail else "")
+    kind = resp.error_kind or "error"
+    detail = (resp.error or "").strip().splitlines()[0][:120]
+    return f"{kind}" + (f": {detail}" if detail else "")
+
+
+class PublicPinnedTransport(httpx.AsyncBaseTransport):
+    """Connect public-audit requests to the DNS-validated IP, not a second lookup."""
+
+    def __init__(self, base_url: str, addresses: list[str],
+                 inner: httpx.AsyncBaseTransport | None = None):
+        parsed = httpx.URL(base_url)
+        self._hostname = parsed.host.casefold()
+        self._netloc = parsed.netloc.decode("ascii") if isinstance(parsed.netloc, bytes) else str(parsed.netloc)
+        self._addresses = tuple(addresses)
+        self._inner = inner or httpx.AsyncHTTPTransport(retries=0)
+        if not self._hostname or not self._addresses:
+            raise ValueError("public audit transport requires a hostname and pinned IPs")
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host.casefold() != self._hostname:
+            raise httpx.ConnectError("public audit attempted to change gateway host", request=request)
+        address = self._addresses[0]
+        original = request.url
+        request.headers["host"] = self._netloc
+        if original.scheme == "https":
+            request.extensions["sni_hostname"] = self._hostname.encode("ascii")
+        request.url = original.copy_with(host=address)
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 def _normalize_base(base_url: str) -> str:
@@ -52,6 +131,16 @@ def _split_system(messages: list[dict[str, str]]) -> tuple[str, list[dict[str, s
     return "\n\n".join(system_parts), rest
 
 
+def _proxy_env_configured() -> bool:
+    """True when httpx would route through an environment proxy."""
+    import os
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "ALL_PROXY", "all_proxy"):
+        if (os.environ.get(name) or "").strip():
+            return True
+    return False
+
+
 class ProbeClient:
     """Thin async wrapper; one instance per run (owns an httpx client)."""
 
@@ -61,25 +150,97 @@ class ProbeClient:
         timeout_s: float = 120.0,
         stream_timeout_s: float = 180.0,
         headers: dict[str, str] | None = None,
+        allow_direct_fallback: bool = True,
+        direct_retry_cooldown_s: float = 180.0,
     ):
         self.spec = spec
         self.timeout_s = timeout_s
         self.stream_timeout_s = stream_timeout_s
         self._headers = dict(headers or {})
+        self._allow_direct_fallback = bool(allow_direct_fallback)
+        self._direct_retry_cooldown_s = max(0.0, float(direct_retry_cooldown_s))
         self._client: httpx.AsyncClient | None = None
+        # A dead egress proxy rejects every CONNECT with an SSL/connect error
+        # while the relay itself is reachable. One bypass attempt is cached for
+        # the rest of the run instead of failing every probe the same way.
+        self._direct_client: httpx.AsyncClient | None = None
+        self._route = "proxy" if _proxy_env_configured() else "direct"
+        # Since the proxy sits in front of an already flaky edge, it also emits
+        # gateway errors (502/503/504) of its own. One direct attempt is tried
+        # for those too; when that also fails the cooldown keeps a real outage
+        # from paying a doomed direct connection on every probe.
+        self._direct_retry_after = 0.0
 
     async def __aenter__(self) -> "ProbeClient":
+        transport = None
+        public_audit = bool(self.spec.extra.get("public_audit"))
+        if public_audit:
+            transport = PublicPinnedTransport(
+                self.spec.base_url,
+                list(self.spec.extra.get("public_dns_ips") or []),
+            )
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(self.timeout_s, connect=15.0),
-            follow_redirects=True,
+            follow_redirects=not bool(self.spec.extra.get("no_redirects") or
+                                      self.spec.extra.get("public_audit")),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            transport=transport,
         )
+        if (self._allow_direct_fallback and not public_audit
+                and _proxy_env_configured()):
+            # trust_env=False ignores HTTP(S)_PROXY: a plain direct connection.
+            self._direct_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_s, connect=15.0),
+                follow_redirects=not bool(self.spec.extra.get("no_redirects")),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                trust_env=False,
+            )
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        for attr in ("_client", "_direct_client"):
+            client = getattr(self, attr)
+            if client is not None:
+                await client.aclose()
+                setattr(self, attr, None)
+
+    def _direct_usable(self) -> bool:
+        return self._direct_client is not None and self._route != "direct"
+
+    async def _try_direct(self, endpoint: str, headers: dict, body: dict,
+                          started: float, req: ProbeRequest) -> ProbeResponse | None:
+        """One bypass attempt after a transport failure; cached when it works."""
+        if not self._direct_usable():
+            return None
+        if req.stream:
+            resp = await self._chat_stream(endpoint, headers, body, started,
+                                           client=self._direct_client)
+        else:
+            resp = await self._chat_once(endpoint, headers, body, started,
+                                         client=self._direct_client)
+        if resp.ok:
+            # The proxy is unusable for this run; keep using the direct route
+            # so the remaining probes do not each pay a failed attempt.
+            self._route = "direct"
+            resp.proxy_fallback = True
+            resp.route = "direct"
+        else:
+            self._direct_retry_after = time.monotonic() + self._direct_retry_cooldown_s
+        return resp
+
+    def _should_try_direct(self, resp: "ProbeResponse") -> bool:
+        """Whether a failed probe is worth one bypass attempt."""
+        if not self._direct_usable():
+            return False
+        if resp.error_kind in ("network", "timeout"):
+            # The proxy tunnel is broken (SSL/connect refused).
+            return True
+        if resp.error_kind == "http_error":
+            # Gateway errors may come from the proxy rather than the relay, but
+            # only pay the bypass when the last one was not also futile.
+            return (resp.http_status in TRANSIENT_HTTP_STATUSES
+                    and time.monotonic() >= self._direct_retry_after)
+        return False
 
     # ------------------------------------------------------------------
     def auth_headers(self, protocol: Protocol) -> dict[str, str]:
@@ -154,11 +315,15 @@ class ProbeClient:
         headers = self.auth_headers(protocol)
         started = time.perf_counter()
 
-        if req.stream:
-            resp = await self._chat_stream(endpoint, headers, body, started)
-        else:
-            resp = await self._chat_once(endpoint, headers, body, started)
-
+        resp = await self._send(endpoint, headers, body, started, req)
+        # Egress proxy dead (SSL/connect refused) or answering gateway errors
+        # while the relay is reachable: retry once without it, then stay direct
+        # for the rest of the run.
+        if not resp.ok and self._should_try_direct(resp):
+            direct = await self._try_direct(endpoint, headers, body, started, req)
+            if direct is not None and direct.ok:
+                resp = direct
+        resp.route = resp.route or self._route
         resp.request = {
             "endpoint": endpoint,
             "protocol": protocol.value,
@@ -177,11 +342,27 @@ class ProbeClient:
         return resp
 
     # ------------------------------------------------------------------
+    async def _send(self, endpoint: str, headers: dict, body: dict, started: float,
+                    req: ProbeRequest,
+                    client: httpx.AsyncClient | None = None) -> ProbeResponse:
+        http = client
+        if http is None:
+            # After a successful bypass, stay on the direct route for good.
+            http = (self._direct_client
+                    if self._route == "direct" and self._direct_client is not None
+                    else self._client)
+        if req.stream:
+            return await self._chat_stream(endpoint, headers, body, started,
+                                           client=http)
+        return await self._chat_once(endpoint, headers, body, started, client=http)
+
     async def _chat_once(self, endpoint: str, headers: dict, body: dict,
-                         started: float) -> ProbeResponse:
-        assert self._client is not None
+                         started: float,
+                         client: httpx.AsyncClient | None = None) -> ProbeResponse:
+        http = client or self._client
+        assert http is not None
         try:
-            r = await self._client.post(endpoint, headers=headers, json=body)
+            r = await http.post(endpoint, headers=headers, json=body)
         except httpx.TimeoutException as exc:
             return ProbeResponse(ok=False, error=f"timeout: {exc}", error_kind="timeout",
                                  latency_ms=int((time.perf_counter() - started) * 1000))
@@ -229,8 +410,10 @@ class ProbeClient:
         return resp
 
     async def _chat_stream(self, endpoint: str, headers: dict, body: dict,
-                           started: float) -> ProbeResponse:
-        assert self._client is not None
+                           started: float,
+                           client: httpx.AsyncClient | None = None) -> ProbeResponse:
+        http = client or self._client
+        assert http is not None
         resp = ProbeResponse(ok=True)
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -239,9 +422,9 @@ class ProbeClient:
         logprobs: list[dict[str, Any]] = []
         chunks = 0
         ttft: int | None = None
-        buf = ""
+        buf_bytes = 0
         try:
-            async with self._client.stream(
+            async with http.stream(
                 "POST", endpoint, headers=headers, json=body,
                 timeout=httpx.Timeout(self.stream_timeout_s, connect=15.0),
             ) as r:
@@ -254,31 +437,43 @@ class ProbeClient:
                     resp.error = raw[:500]
                     resp.latency_ms = int((time.perf_counter() - started) * 1000)
                     return resp
-                async for line in r.aiter_lines():
-                    if not line:
+                resp.stream_done = False
+                resp.stream_complete = False
+                async for payload, size in _sse_payloads(r.aiter_lines(), resp):
+                    buf_bytes += size
+                    if payload is None:
                         continue
-                    buf += line + "\n"
-                    if not line.startswith("data:"):
-                        if line.startswith("event:"):
-                            continue
-                        continue
-                    payload = line[5:].strip()
                     if payload == "[DONE]":
+                        resp.stream_done = True
+                        resp.stream_complete = True
                         break
                     try:
                         obj = json.loads(payload)
-                    except Exception:
+                    except (ValueError, RecursionError):
+                        resp.stream_parse_errors += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        resp.stream_parse_errors += 1
                         continue
                     chunks += 1
-                    if ttft is None and _chunk_has_text(obj):
-                        ttft = int((time.perf_counter() - started) * 1000)
-                    _accumulate_chunk(obj, text_parts, reasoning_parts, logprobs)
-                    maybe_usage = _chunk_usage(obj)
-                    if maybe_usage is not None:
-                        usage = maybe_usage
-                    fr = _chunk_finish(obj)
-                    if fr:
-                        finish_reason = fr
+                    _retain_stream_frame(resp, obj)
+                    if obj.get("type") == "message_stop":
+                        resp.stream_complete = True
+                    try:
+                        if ttft is None and _chunk_has_text(obj):
+                            ttft = int((time.perf_counter() - started) * 1000)
+                        _accumulate_chunk(obj, text_parts, reasoning_parts, logprobs)
+                        maybe_usage = _chunk_usage(obj)
+                        if maybe_usage is not None:
+                            maybe_usage.raw = _stream_usage_evidence(maybe_usage.raw)
+                            usage = maybe_usage
+                        fr = _chunk_finish(obj)
+                        if fr:
+                            finish_reason = fr
+                    except (TypeError, ValueError, AttributeError, IndexError):
+                        # Keep raw field types for provider checks even when a
+                        # malformed chunk cannot populate the normalized model.
+                        resp.stream_parse_errors += 1
         except httpx.TimeoutException as exc:
             resp.ok = False
             resp.error_kind = "timeout"
@@ -296,7 +491,7 @@ class ProbeClient:
         resp.latency_ms = int((time.perf_counter() - started) * 1000)
         resp.ttft_ms = ttft
         resp.stream_chunks = chunks
-        resp.raw_response = {"_stream_buffer_bytes": len(buf)}
+        resp.raw_response = {"_stream_buffer_bytes": buf_bytes}
         _detect_refusal(resp)
         return resp
 
@@ -347,7 +542,13 @@ class ProbeClient:
             "reported_cache_read": usage.cache_read_tokens if usage else None,
             "latency_ms": resp.latency_ms,
             "ttft_ms": resp.ttft_ms,
-            "payload": resp.request,
+            "payload": {**resp.request, **({"stream_evidence": {
+                "done": resp.stream_done,
+                "complete": resp.stream_complete,
+                "frames": resp.stream_frames,
+                "truncated": resp.stream_evidence_truncated,
+                "parse_errors": resp.stream_parse_errors,
+            }} if req.stream else {})},
             "response_excerpt": (resp.text or resp.error or "")[:2000],
         }
 
@@ -356,6 +557,139 @@ class ProbeClient:
 # helpers
 # --------------------------------------------------------------------------
 _SENSITIVE_HEADERS = {"authorization", "x-api-key", "api-key", "cookie"}
+
+# Evidence is deliberately not a wire transcript. Keep a prefix for identity /
+# logprobs and a rolling tail for final usage; completion flags never roll out.
+_STREAM_FRAME_LIMIT = 64
+_STREAM_PREFIX_FRAMES = 16
+_STREAM_FRAME_BYTES = 4096
+_STREAM_EVENT_BYTES = 256 * 1024
+_STREAM_EVENT_LINES = 1024
+_STREAM_USAGE_KEYS = frozenset({
+    "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
+    "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "cache_creation_input_tokens",
+    "cache_read_input_tokens", "cached_tokens", "reasoning_tokens",
+    "audio_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens",
+    "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens",
+})
+_STREAM_USAGE_DETAILS = frozenset({
+    "prompt_tokens_details", "completion_tokens_details", "cache_creation",
+})
+
+
+async def _sse_payloads(lines: AsyncIterator[str], resp: ProbeResponse
+                        ) -> AsyncIterator[tuple[str | None, int]]:
+    """Join SSE data lines at event boundaries, with bounded pending data.
+
+    HTTPX owns line decoding (including CRLF). The limit applies after a line
+    has been decoded, not to HTTPX's internal buffer for a single long line.
+    """
+    parts: list[str] = []
+    size = 0
+    omitted = False
+    async for line in lines:
+        yield None, len(line.encode("utf-8")) + 1
+        if not line:
+            if parts and not omitted:
+                yield "\n".join(parts).strip(), 0
+            parts, size, omitted = [], 0, False
+        elif line.startswith("data:") and not omitted:
+            data = line[5:]
+            if data.startswith(" "):
+                data = data[1:]
+            size += len(data.encode("utf-8")) + 1
+            if size > _STREAM_EVENT_BYTES or len(parts) >= _STREAM_EVENT_LINES:
+                resp.stream_evidence_truncated = True
+                parts = []
+                omitted = True
+            else:
+                parts.append(data)
+    if parts and not omitted:
+        yield "\n".join(parts).strip(), 0
+
+
+def _stream_scalar(value: Any) -> Any:
+    # Retain JSON scalar types, but never arbitrary strings, nested payloads,
+    # nonfinite floats, or giant integers. Invalid billing types stay invalid.
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value.bit_length() <= 63:
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    if isinstance(value, dict):
+        return {}
+    if isinstance(value, list):
+        return []
+    return "<redacted>"
+
+
+def _stream_usage_evidence(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _STREAM_USAGE_KEYS:
+        if key in raw:
+            out[key] = _stream_scalar(raw[key])
+    for key in _STREAM_USAGE_DETAILS:
+        if key in raw:
+            detail = raw[key]
+            out[key] = ({name: _stream_scalar(detail[name])
+                         for name in _STREAM_USAGE_KEYS if name in detail}
+                        if isinstance(detail, dict) else _stream_scalar(detail))
+    if any(key not in _STREAM_USAGE_KEYS | _STREAM_USAGE_DETAILS for key in raw):
+        out["_other_fields"] = True
+    return out
+
+
+def _retain_stream_frame(resp: ProbeResponse, obj: dict[str, Any]) -> None:
+    # Fixed allowlist prevents credentials, text/reasoning, tool arguments,
+    # URLs, images, or attacker-controlled field names entering this evidence.
+    frame: dict[str, Any] = {}
+    first_key = next(iter(obj), "")
+    frame["_first_key"] = first_key if first_key in {
+        "id", "object", "created", "model", "choices", "usage", "type",
+        "system_fingerprint",
+    } else "<other>"
+    if "usage" in obj:
+        frame["usage"] = (_stream_usage_evidence(obj["usage"])
+                          if isinstance(obj["usage"], dict) else _stream_scalar(obj["usage"]))
+    if "system_fingerprint" in obj:
+        fp = obj["system_fingerprint"]
+        frame["system_fingerprint"] = (fp if isinstance(fp, str) and
+                                       re.fullmatch(r"[0-9a-f]{32}", fp) else _stream_scalar(fp))
+    if "choices" in obj:
+        choices = obj["choices"]
+        frame["choices"] = []
+        if isinstance(choices, list):
+            if len(choices) > 4:
+                resp.stream_evidence_truncated = True
+            for choice in choices[:4]:
+                if not isinstance(choice, dict):
+                    continue
+                projected: dict[str, Any] = {}
+                if "logprobs" in choice:
+                    projected["logprobs"] = None if choice["logprobs"] is None else {}
+                if "finish_reason" in choice:
+                    reason = choice["finish_reason"]
+                    projected["finish_reason"] = (reason if isinstance(reason, str) and reason in {
+                        "stop", "length", "tool_calls", "content_filter", "function_call",
+                    } else _stream_scalar(reason))
+                frame["choices"].append(projected)
+    etype = obj.get("type")
+    if isinstance(etype, str) and etype in {
+        "message_start", "message_delta", "message_stop", "content_block_start",
+        "content_block_delta", "content_block_stop", "ping", "error",
+    }:
+        frame["type"] = etype
+    message = obj.get("message")
+    if etype == "message_start" and isinstance(message, dict) and isinstance(message.get("usage"), dict):
+        frame["message"] = {"usage": _stream_usage_evidence(message["usage"])}
+    if len(json.dumps(frame, ensure_ascii=False).encode("utf-8")) > _STREAM_FRAME_BYTES:
+        frame = {"_first_key": frame["_first_key"], "_omitted": True}
+        resp.stream_evidence_truncated = True
+    if len(resp.stream_frames) == _STREAM_FRAME_LIMIT:
+        del resp.stream_frames[_STREAM_PREFIX_FRAMES]
+        resp.stream_evidence_truncated = True
+    resp.stream_frames.append(frame)
 
 
 def _pick_headers(headers: httpx.Headers) -> dict[str, str]:

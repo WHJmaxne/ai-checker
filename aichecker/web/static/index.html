@@ -3,35 +3,39 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="theme-color" content="#f6f6f2" />
 <title>AI 渠道检测 · aichecker</title>
 <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
+<a class="skip-link" href="#main">跳到主要内容</a>
 <div id="app">
-  <aside class="sidebar">
+  <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <span class="logo">◎</span>
+      <span class="logo" aria-hidden="true">a</span>
       <div>
-        <div class="brand-title">AI 渠道检测</div>
-        <div class="brand-sub">new-api / sub2api / OpenAI 兼容</div>
+        <div class="brand-title">aichecker</div>
+        <div class="brand-sub">AI 渠道检测台</div>
       </div>
+      <button class="nav-close" id="nav-close" aria-label="关闭导航">×</button>
     </div>
-    <nav id="nav">
-      <a href="#/dashboard" data-view="dashboard">总览</a>
-      <a href="#/discovery" data-view="discovery">实例发现</a>
-      <a href="#/targets" data-view="targets">检测目标</a>
-      <a href="#/runs" data-view="runs">运行记录</a>
-      <a href="#/banks" data-view="banks">题库</a>
-      <a href="#/settings" data-view="settings">设置</a>
+    <nav id="nav" aria-label="主导航">
+      <div class="nav-caption">工作台</div>
+      <a href="#/dashboard" data-view="dashboard"><span class="nav-icon" aria-hidden="true">⌂</span>总览</a>
+      <a href="#/targets" data-view="targets"><span class="nav-icon" aria-hidden="true">▦</span>检测目标</a>
+      <a href="#/runs" data-view="runs"><span class="nav-icon" aria-hidden="true">◷</span>运行记录</a>
+      <div class="nav-caption nav-caption-spaced">管理</div>
+      <a href="#/discovery" data-view="discovery"><span class="nav-icon" aria-hidden="true">⌕</span>实例发现</a>
+      <a href="#/banks" data-view="banks"><span class="nav-icon" aria-hidden="true">▤</span>检测题库</a>
+      <a href="#/settings" data-view="settings"><span class="nav-icon" aria-hidden="true">⚙</span>设置</a>
     </nav>
-    <div class="sidebar-foot">
-      <span id="health">…</span>
-    </div>
+    <div class="sidebar-foot"><span class="health-dot" aria-hidden="true"></span><span id="health">正在连接服务…</span></div>
   </aside>
-  <main id="main"></main>
+  <button id="nav-scrim" class="nav-scrim" aria-label="关闭导航"></button>
+  <main id="main" tabindex="-1"></main>
 </div>
-<div id="toast" class="toast hidden"></div>
-<div id="modal" class="modal hidden"><div class="modal-box"><div class="modal-head"><span id="modal-title"></span><button id="modal-close">✕</button></div><div id="modal-body"></div></div></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<div id="modal" class="modal hidden" role="presentation"><section class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><div class="eyebrow">AI 渠道检测</div><h2 id="modal-title"></h2></div><button id="modal-close" class="icon-button" aria-label="关闭对话框">×</button></div><div id="modal-body"></div></section></div>
 <script src="/static/app.js"></script>
 </body>
 </html>
