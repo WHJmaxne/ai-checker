@@ -124,7 +124,7 @@ async def test_default_run_is_core_suite_with_80_request_budget(env, monkeypatch
                             stub_check(check_id, body=observe))
 
     assert DEFAULT_SUITE == (
-        "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+        "fingerprint", "injection", "token_audit", "cache", "iq",
     )
     assert DEFAULT_MAX_REQUESTS == 80
     assert engine_module_default_suite() == list(DEFAULT_SUITE)
@@ -135,7 +135,7 @@ async def test_default_run_is_core_suite_with_80_request_budget(env, monkeypatch
     assert run["suite"] == list(DEFAULT_SUITE)
     assert observed_budgets == [80] * len(DEFAULT_SUITE)
     assert run["summary"]["coverage"] == {
-        "requested": 6, "completed": 6, "errors": 0, "skipped": 0, "missing": 0,
+        "requested": 5, "completed": 5, "errors": 0, "skipped": 0, "missing": 0,
     }
 
 
@@ -280,23 +280,23 @@ async def test_transient_gateway_blip_recovers_and_the_run_finishes(env, monkeyp
 
 @pytest.mark.asyncio
 async def test_check_without_a_data_source_is_cancelled_not_left_as_untested(env, monkeypatch):
-    """A check that cancels itself (no panel logs) leaves no 未测 card behind."""
+    """A check that cancels itself for lack of evidence leaves no 未测 card."""
     _, store, engine, target_id = env
     monkeypatch.setitem(REGISTRY, "fingerprint", stub_check("fingerprint"))
 
     async def cancel_itself(self, ctx):
         return self.result(
             CheckStatus.SKIPPED, None, 0.0,
-            "已取消账单对账：面板无用量日志，没有可对账的数据。",
+            "数据源不可用，此检测已取消。",
             {"cancelled": True}, [], time.perf_counter(), ctx,
             error="not_applicable")
 
-    monkeypatch.setitem(REGISTRY, "billing", type(
-        "Stub_cancelled_billing", (Check,),
-        {"check_id": "billing", "title": "隐藏计费与幽灵扣费检测",
+    monkeypatch.setitem(REGISTRY, "source_check", type(
+        "Stub_cancelled_source_check", (Check,),
+        {"check_id": "source_check", "title": "无数据源检测",
          "run": cancel_itself}))
 
-    run_id = await engine.run_and_wait(target_id, ["fingerprint", "billing"],
+    run_id = await engine.run_and_wait(target_id, ["fingerprint", "source_check"],
                                        poll_s=0.005)
     run = store.get_run(run_id)
     summary = run["summary"]
@@ -307,7 +307,7 @@ async def test_check_without_a_data_source_is_cancelled_not_left_as_untested(env
     assert summary["coverage"] == {"requested": 1, "completed": 1,
                                    "errors": 0, "skipped": 0, "missing": 0}
     assert [row["check_id"] for row in store.list_results(run_id)] == ["fingerprint"]
-    assert [item["check_id"] for item in summary["cancelled_checks"]] == ["billing"]
+    assert [item["check_id"] for item in summary["cancelled_checks"]] == ["source_check"]
     assert "已取消" in summary["conclusion"]
     assert "未执行" not in json.dumps(summary, ensure_ascii=False)
 
@@ -316,7 +316,7 @@ def test_public_run_omits_cancelled_checks_and_notes_them():
     """A cancelled check must not make the projected run look incomplete."""
     report = public_run({
         "id": 9, "target_id": 1, "status": "done",
-        "suite": ["fingerprint", "billing"],
+        "suite": ["fingerprint", "source_check"],
         "summary": {
             "run_id": 9, "target_id": 1, "status": "done",
             "overall_status": "pass", "conclusion": "检测已完成。",
@@ -327,7 +327,7 @@ def test_public_run_omits_cancelled_checks_and_notes_them():
                         "metrics": {"passed": 7, "total": 7},
                         "confidence": 0.9}],
             "cancelled_checks": [{
-                "check_id": "billing", "title": "隐藏计费与幽灵扣费检测",
+                "check_id": "source_check", "title": "无数据源检测",
                 "reason": "已取消账单对账：面板无用量日志，没有可对账的数据。",
             }],
         },
@@ -337,7 +337,7 @@ def test_public_run_omits_cancelled_checks_and_notes_them():
     assert summary["coverage"]["requested"] == 1
     assert summary["coverage"]["missing"] == 0
     assert summary["overall_status"] == "pass"
-    assert [item["check_id"] for item in summary["cancelled_checks"]] == ["billing"]
+    assert [item["check_id"] for item in summary["cancelled_checks"]] == ["source_check"]
     assert "已取消" in summary["conclusion"]
     assert "运行未完成" not in summary["conclusion"]
 
@@ -363,9 +363,9 @@ async def test_schedule_ownership_sentinel_is_not_reported_as_unknown_check(env,
 @pytest.mark.asyncio
 async def test_disabled_check_is_reported_as_skipped_not_pass(env, monkeypatch):
     cfg, store, engine, target_id = env
-    monkeypatch.setitem(REGISTRY, "billing", stub_check("billing"))
-    cfg.data["checks"]["billing"] = {"enabled": False}
-    run_id = await engine.run_and_wait(target_id, ["billing"], poll_s=0.005)
+    monkeypatch.setitem(REGISTRY, "source_check", stub_check("source_check"))
+    cfg.data["checks"]["source_check"] = {"enabled": False}
+    run_id = await engine.run_and_wait(target_id, ["source_check"], poll_s=0.005)
     result = store.list_results(run_id)[0]
     summary = store.get_run(run_id)["summary"]
     assert result["status"] == "skipped"
@@ -383,10 +383,10 @@ async def test_budget_exhaustion_cannot_be_swallowed_into_pass(env, monkeypatch)
             model="", messages=[ChatMessage(role="user", content="test")]), est_tokens=1)
         assert response.error_kind == "budget"
 
-    monkeypatch.setitem(REGISTRY, "billing", stub_check(
-        "billing", summary="检查通过。", body=spend_budget))
+    monkeypatch.setitem(REGISTRY, "source_check", stub_check(
+        "source_check", summary="检查通过。", body=spend_budget))
     run_id = await engine.run_and_wait(
-        target_id, ["billing"], {"max_requests": 0}, poll_s=0.005)
+        target_id, ["source_check"], {"max_requests": 0}, poll_s=0.005)
     run = store.get_run(run_id)
     result = store.list_results(run_id)[0]
     assert run["status"] == "failed"

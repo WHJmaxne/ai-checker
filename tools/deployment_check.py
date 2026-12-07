@@ -89,8 +89,8 @@ def main():
             catalog.raise_for_status()
             core = catalog.json()["default_suite"]
             report["default_suite"] = core
-            if core != ["fingerprint", "injection", "token_audit", "cache", "billing", "iq"]:
-                raise RuntimeError("Deployed image does not expose the core 6-check suite")
+            if core != ["fingerprint", "injection", "token_audit", "cache", "iq"]:
+                raise RuntimeError("Deployed image does not expose the core 5-check suite")
             presets = client.get("/api/presets")
             presets.raise_for_status()
         if args.scan:

@@ -100,7 +100,7 @@ curl -s -X POST localhost:8787/api/instances/2/sync -H 'Content-Type: applicatio
 curl -s -X POST localhost:8787/api/targets/bulk_from_instance -H 'Content-Type: application/json' \
      -d '{"instance_id":1,"base_url":"http://127.0.0.1:3000","api_key":"sk-...","models":["gpt-4o-mini"]}' | jq
 curl -s -X POST localhost:8787/api/targets/1/run -H 'Content-Type: application/json' \
-     -d '{"suite":["iq","dilution","injection","token_audit","billing"]}' | jq
+     -d '{"suite":["iq","dilution","injection","token_audit"]}' | jq
 
 # 4) 取结果与导出
 curl -s localhost:8787/api/runs/1 | jq '{status:.run.status, grade:.risk_grade, score:.run.summary.overall_score}'

@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
@@ -71,7 +71,7 @@ def _audit(message: str) -> None:
 
 _PUBLIC_SECTION_ORDER = (
     # Core sections first: the reference public audit runs them by default.
-    "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+    "fingerprint", "injection", "token_audit", "cache", "iq",
     "token_inflation", "tools", "web", "knowledge",
     "thinking", "deepseek_official", "kimi_kvv", "vision",
 )
@@ -1183,6 +1183,40 @@ def create_app() -> FastAPI:
         payload = {"runs": [public_run(run) for run in runs]}
         return with_metadata(payload, paging)
 
+    def run_artifact(run_id: int, artifact_id: int) -> dict[str, Any]:
+        if not store.get_run(run_id):
+            raise HTTPException(404, "run not found")
+        artifact = store.get_artifact(run_id, "pelican", artifact_id)
+        if artifact is None:
+            raise HTTPException(404, "artifact not found")
+        return {
+            **artifact,
+            "media_type": artifact["content_type"],
+            "filename": f"pelican-run-{run_id}-{artifact_id}.html",
+        }
+
+    @app.get("/api/runs/{run_id}/artifacts/{artifact_id}")
+    async def get_run_artifact(run_id: int, artifact_id: int) -> JSONResponse:
+        artifact = run_artifact(run_id, artifact_id)
+        # Source is deliberately not passed through report redaction, which
+        # would change the generated program. This endpoint shares API auth.
+        return JSONResponse({"artifact": artifact}, headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.get("/api/runs/{run_id}/artifacts/{artifact_id}/download")
+    async def download_run_artifact(run_id: int, artifact_id: int) -> Response:
+        artifact = run_artifact(run_id, artifact_id)
+        # Never serve model-generated HTML as an executable same-origin page.
+        return Response(artifact["content"].encode("utf-8"),
+                        media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{artifact["filename"]}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        })
+
     @app.get("/api/runs/{run_id}/probes")
     async def get_run_probes(run_id: int,
                              page: int | None = Query(None, ge=1),
@@ -1693,11 +1727,14 @@ def _masked_config(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_options(payload: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any]]:
-    from ..checks import all_checks
+    from ..checks import RETIRED_CHECK_IDS, all_checks
     suite = payload.get("suite")
     if suite is not None:
         if not isinstance(suite, list) or not suite or any(not isinstance(c, str) for c in suite):
             raise HTTPException(400, "suite 必须是非空的检测项数组")
+        suite = [check_id for check_id in suite if check_id not in RETIRED_CHECK_IDS]
+        if not suite:
+            raise HTTPException(400, "所选检测项已移除，请选择可用的检测项")
         known = {check.check_id for check in all_checks()}
         unknown = sorted(set(suite) - known)
         if unknown:

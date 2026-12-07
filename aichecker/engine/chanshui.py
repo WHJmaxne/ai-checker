@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .reporting import _enum_value, _model_dict, _secret, public_result
+from ..checks.base import RETIRED_CHECK_IDS
+from .reporting import _enum_value, _model_dict, _secret, public_result, public_run
 from .chanshui_scoring import section_points
 
 SECTION_WEIGHTS = {
@@ -95,6 +96,12 @@ def _stream_integrity(results: dict[str, dict[str, Any]], selected: set[str],
                 payload = {}
         if not isinstance(payload, dict):
             payload = {}
+        purpose = str(row.get("purpose") or payload.get("purpose") or "")
+        if (purpose.split(":", 1)[0] in RETIRED_CHECK_IDS | {"pelican"}
+                or str(row.get("check_id")) in RETIRED_CHECK_IDS | {"pelican"}):
+            # Artifact generation and retired audit probes are not evidence of
+            # the channel's stream/interface integrity.
+            continue
         evidence = payload.get("stream_evidence")
         evidence = evidence if isinstance(evidence, dict) else {}
         streamed = (payload.get("stream") is True or bool(evidence)
@@ -285,12 +292,23 @@ def chanshui_report(
     """
     raw_run = _result_dict(run)
     raw_target = _result_dict(target)
-    summary = raw_run.get("summary")
-    if not isinstance(summary, dict):
-        summary = {}
-    raw_results = results if isinstance(results, (list, tuple)) else summary.get("checks", [])
+    original_summary = raw_run.get("summary")
+    if isinstance(original_summary, str):
+        try:
+            original_summary = json.loads(original_summary)
+        except (TypeError, ValueError):
+            original_summary = {}
+    original_summary = original_summary if isinstance(original_summary, dict) else {}
+    raw_results = results if isinstance(results, (list, tuple)) else original_summary.get("checks", [])
     if not isinstance(raw_results, (list, tuple)):
         raw_results = []
+    # Use the same active suite, lifecycle and coverage projection as public_run.
+    # Keep raw (non-retired) metrics here for the legacy scored report format.
+    raw_run = public_run(raw_run, raw_results)
+    summary = raw_run["summary"]
+    visible_ids = {str(item.get("check_id")) for item in summary["checks"]}
+    raw_results = [item for item in raw_results
+                   if str(_result_dict(item).get("check_id")) in visible_ids]
 
     section_results: dict[str, dict[str, Any]] = {}
     sections: dict[str, Any] = {}
@@ -309,6 +327,16 @@ def chanshui_report(
             # public verdict after the retained rounds have been corrected.
             raw = public_result(raw)
         local_status = str(_enum_value(raw.get("status") or "inconclusive")).lower()
+        if check_id == "pelican":
+            projected = public_result(raw)
+            reason = projected.get("display", {}).get("detail", "")
+            section_results[check_id] = {
+                **_safe(projected.get("metrics") or {}),
+                "status": local_status, "reason": reason,
+                "display": projected.get("display") or {},
+            }
+            sections[check_id] = {"status": local_status, "reason": reason}
+            continue
         metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
         status = _compatible_status(check_id, local_status, metrics)
         raw_points, raw_maximum, applicable, known = section_points(
@@ -316,7 +344,10 @@ def chanshui_report(
         score = round(100 * raw_points / raw_maximum) if raw_maximum > 0 and known else None
         score_known[check_id] = known
         safe_metrics = _safe(raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {})
-        safe_findings = _safe(raw.get("findings") if isinstance(raw.get("findings"), list) else [])
+        raw_findings = raw.get("findings") if isinstance(raw.get("findings"), list) else []
+        safe_findings = _safe([finding for finding in raw_findings
+                               if str(_result_dict(finding).get("check_id"))
+                               not in RETIRED_CHECK_IDS])
         section = {
             "status": status,
             "pass": True if status == "pass" else False if status in {"warn", "fail", "error"} else None,
@@ -382,7 +413,7 @@ def chanshui_report(
     verdict: dict[str, Any] = {"sections": sections, "total": total}
     for key in (
         "fingerprint", "injection", "cache", "tools", "web", "knowledge",
-        "token_inflation", "thinking", "deepseek_official", "kimi_kvv", "iq", "vision",
+        "token_inflation", "thinking", "deepseek_official", "kimi_kvv", "iq", "vision", "pelican",
     ):
         if key in section_results:
             verdict[key] = section_results[key]
@@ -422,6 +453,11 @@ def chanshui_report(
     return {
         "id": raw_run.get("id") or raw_run.get("run_id") or summary.get("run_id"),
         "status": run_status,
+        "overall_status": summary["overall_status"],
+        "conclusion": summary["conclusion"],
+        "coverage": summary["coverage"],
+        "suite": raw_run.get("suite", []),
+        "cancelled_checks": summary["cancelled_checks"],
         "model": _secret(model),
         "protocol": protocol,
         "created_at": created,

@@ -3,7 +3,7 @@
 1. cache: reads that start after round 1 on a run-unique prefix are real
    continuity, not missing evidence (OpenAI-style protocols have no write
    counter).
-2. billing: zero panel logs cannot produce an unearned pass.
+2. retired billing results cannot remain as cards or decide a report.
 3. iq: reasoning traces that consume the whole output budget must not turn
    into "the model scored 0".
 """
@@ -13,7 +13,7 @@ import asyncio
 from typing import Any
 
 from aichecker.checks.base import Budget, CheckContext
-from aichecker.checks.billing import BillingCheck
+from aichecker.engine.reporting import public_run
 from aichecker.checks.cache import CacheCheck
 from aichecker.checks.iq import IQCheck
 from aichecker.config import Config
@@ -77,66 +77,18 @@ def test_cache_read_on_the_very_first_round_is_still_a_fake_hit():
 
 
 # --------------------------------------------------------------------------
-# 2. billing with no panel logs
+# 2. historical billing is retired regardless of its old verdict/data source
 # --------------------------------------------------------------------------
-class FakeStore:
-    def __init__(self, records: list[dict[str, Any]]):
-        self._records = records
-
-    def list_probe_records(self, run_id: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        return list(self._records)
-
-
-class FakeAdapter:
-    def __init__(self, logs: list[dict[str, Any]], pricing: dict[str, Any] | None = None):
-        self._logs = logs
-        self._pricing = pricing or {}
-
-    async def recent_logs(self, since_ts: float | None = None,
-                          limit: int = 500) -> list[dict[str, Any]]:
-        return list(self._logs)
-
-    async def pricing_snapshot(self) -> dict[str, Any]:
-        return dict(self._pricing)
-
-
-def _billing_ctx(logs: list[dict[str, Any]],
-                 spec_extra: dict[str, Any] | None = None) -> CheckContext:
-    records = [{"purpose": "token_audit:x", "ok": True, "model": "gpt-4o-mini",
-                "reported_prompt": 10, "reported_completion": 5}]
-    # No base_url/api_key → the declared-multiplier lookup is skipped, so the
-    # verdict depends only on the panel logs.
-    return CheckContext(
-        TargetSpec(model="gpt-4o-mini", extra=dict(spec_extra or {})), None,
-        Config({"checks": {}, "thresholds": {}}),
-        store=FakeStore(records), run_id=1, instance={"id": 7},
-        extra={"adapter": FakeAdapter(logs)}, budget=Budget(10, 10_000), seed=3)
-
-
-def test_billing_without_panel_logs_cancels_instead_of_reporting_an_unmeasured_item():
-    result = asyncio.run(BillingCheck().run(_billing_ctx([])))
-
-    # Zero logs means there is nothing to reconcile: the check cancels itself
-    # (the runner drops it) instead of showing a permanent "未测" item — and it
-    # still never becomes an unearned pass.
-    assert result.status == CheckStatus.SKIPPED
-    assert result.error == "not_applicable"
-    assert result.score is None
-    assert result.metrics["signals"]["ghost_requests"] == "unknown"
-    assert result.metrics["cancelled"] is True
-    assert "已取消账单对账" in result.summary
-    assert "reconciliation_limitation" in result.metrics
-
-
-def test_billing_on_an_upstream_direct_target_explains_the_missing_panel_rows():
-    """Direct-probe targets are never served by the panel: say so, don't blame the link."""
-    result = asyncio.run(BillingCheck().run(
-        _billing_ctx([], spec_extra={"upstream_direct": True})))
-
-    assert result.status == CheckStatus.SKIPPED
-    assert result.error == "not_applicable"
-    assert "上游直连" in result.summary
-    assert "日志为 0 条" not in result.summary
+def test_historical_billing_without_logs_is_not_an_unmeasured_card():
+    report = public_run({
+        "suite": ["cache", "billing"], "status": "done",
+        "summary": {"overall_status": "warn"},
+    }, [{"check_id": "billing", "status": "inconclusive", "metrics": {
+        "panel_logs": {"total": 0}, "reconciliation_limitation": "没有日志"}},
+        {"check_id": "cache", "status": "inconclusive", "metrics": {}}])
+    assert [row["check_id"] for row in report["summary"]["cards"]] == ["cache"]
+    assert report["suite"] == ["cache"]
+    assert report["summary"]["cancelled_checks"] == []
 
 
 # --------------------------------------------------------------------------
@@ -449,14 +401,12 @@ def test_stream_comparison_keeps_a_genuine_missing_body_as_mismatch():
 def test_display_cards_carry_a_placeholder_when_the_value_is_unknown():
     from aichecker.engine.reporting import public_result
 
-    billing = public_result({
+    assert public_result({
         "check_id": "billing", "status": "inconclusive",
         "summary": "无法完成账单对账：窗口内面板日志为 0 条",
         "metrics": {"signals": {"ghost_requests": "unknown"},
                     "our_requests": {"total": 31}, "panel_logs": {"total": 0}},
-    })["display"]
-    assert billing["value"] is None
-    assert billing["placeholder"] == "无面板日志，无法对账"
+    }) == {}
 
     cache = public_result({
         "check_id": "cache", "status": "inconclusive",

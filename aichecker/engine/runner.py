@@ -22,7 +22,7 @@ from ..models import (
     Severity,
     TargetSpec,
 )
-from ..checks.base import SUITE_ANNOTATIONS
+from ..checks.base import RETIRED_CHECK_IDS, SUITE_ANNOTATIONS
 from ..probes.client import ProbeClient
 from ..store import Store
 from .presets import DEFAULT_MAX_REQUESTS
@@ -128,10 +128,10 @@ class Engine:
         if not target:
             raise ValueError(f"target {target_id} not found")
         selected_suite = _default_suite(self.cfg) if suite is None else list(suite)
-        # Schedule ownership markers (e.g. panel_sync) are annotations, not
-        # checks: drop them so a patrol run does not end as "unknown check".
+        # Schedule ownership markers and retired checks are not executable.
+        # Keep an explicitly emptied legacy suite empty, without fallback.
         selected_suite = [check_id for check_id in selected_suite
-                          if check_id not in SUITE_ANNOTATIONS]
+                          if check_id not in SUITE_ANNOTATIONS | RETIRED_CHECK_IDS]
         if config_overrides is not None and not isinstance(config_overrides, dict):
             raise ValueError("config_overrides must be an object")
         overrides = dict(config_overrides or {})
@@ -307,7 +307,11 @@ class Engine:
         # Rebuilt from config inside the try so a bad value is reported as a
         # failed run instead of leaving the row stuck in "running".
         health = UpstreamHealth()
+        suite = [check_id for check_id in suite
+                 if check_id not in RETIRED_CHECK_IDS | SUITE_ANNOTATIONS]
         try:
+            if not suite:
+                raise ValueError("检测套件为空，未执行任何检测。")
             health = UpstreamHealth(
                 abort_after=_cfg_int(
                     engine_cfg.get("abort_after_upstream_failures"), 6,
@@ -442,11 +446,8 @@ class Engine:
                             result, CheckStatus.ERROR,
                             "请求预算已耗尽，本项检测未完成。", "budget exhausted")
                     if _is_not_applicable(result):
-                        # The check has no usable data source at all (e.g. the
-                        # billing reconciliation with zero panel logs). It is
-                        # cancelled here: dropped from the results/coverage so
-                        # the report does not carry a permanently unmeasured
-                        # "未测" item, with the reason kept in the summary.
+                        # The check has no usable data source at all. Drop it
+                        # from results/coverage and keep its reason as a note.
                         cancelled_checks.append({
                             "check_id": result.check_id,
                             "title": result.title,
@@ -674,6 +675,8 @@ def _results_from_store(store: Store, run: dict[str, Any]) -> list[CheckResult]:
     except Exception:
         stored_rows = []
     for row in stored_rows:
+        if str(row.get("check_id")) in RETIRED_CHECK_IDS:
+            continue
         try:
             status = CheckStatus(str(row.get("status") or "inconclusive"))
         except ValueError:
@@ -700,6 +703,8 @@ def _results_from_store(store: Store, run: dict[str, Any]) -> list[CheckResult]:
     raw_checks = summary.get("checks") if isinstance(summary, dict) else None
     if isinstance(raw_checks, list):
         for raw in raw_checks:
+            if isinstance(raw, dict) and str(raw.get("check_id")) in RETIRED_CHECK_IDS:
+                continue
             try:
                 results.append(CheckResult.model_validate(raw))
             except Exception:
@@ -796,7 +801,10 @@ def _aggregate(run_id: int, results: list[CheckResult], cfg: Config,
                upstream_health: dict[str, Any] | None = None,
                cancelled: list[dict[str, Any]] | None = None) -> RunSummary:
     del cfg  # We no longer weight or score check outcomes.
-    requested = list(suite) if suite is not None else [r.check_id for r in results]
+    results = [result for result in results if result.check_id not in RETIRED_CHECK_IDS]
+    requested = [check_id for check_id in
+                 (suite if suite is not None else [r.check_id for r in results])
+                 if check_id not in RETIRED_CHECK_IDS | SUITE_ANNOTATIONS]
     check_ids = [r.check_id for r in results]
     missing = max(0, len(requested) - len(check_ids))
     errors = sum(r.status == CheckStatus.ERROR for r in results)
@@ -854,7 +862,8 @@ def _aggregate(run_id: int, results: list[CheckResult], cfg: Config,
         conclusion += (
             f"（上游曾短暂不可用，已自动恢复 {recovered} 次并继续完成检测"
             f"，恢复探针 {int(health.get('recovery_canaries') or 0)} 次。）")
-    cancelled_items = [item for item in (cancelled or []) if isinstance(item, dict)]
+    cancelled_items = [item for item in (cancelled or []) if isinstance(item, dict)
+                       and str(item.get("check_id")) not in RETIRED_CHECK_IDS]
     if cancelled_items:
         # Cancelled checks are not part of the run any more, but the report must
         # still say which ones were dropped and why.

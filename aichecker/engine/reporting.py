@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from ..checks.base import RETIRED_CHECK_IDS, SUITE_ANNOTATIONS
 from ..models import CheckStatus, RunStatus
 from ..probes.cache_metrics import cache_accounting
 from ..probes.usage import token_count
@@ -526,57 +527,39 @@ def _token_audit_display(metrics: dict[str, Any], status: str) -> dict[str, Any]
     }
 
 
-def _billing_display(metrics: dict[str, Any], status: str,
-                     summary: str) -> dict[str, Any]:
-    """Hidden-billing card: reconstructed cost vs what the panel actually charged."""
-    reconciliation = metrics.get("reconciliation")
-    reconciliation = reconciliation if isinstance(reconciliation, dict) else {}
-    expected = reconciliation.get("expected_quota")
-    charged = reconciliation.get("charged_quota_matched")
-    matched = reconciliation.get("matched_log_count")
-    signals = metrics.get("signals") if isinstance(metrics.get("signals"), dict) else {}
-    ours = metrics.get("our_requests") if isinstance(metrics.get("our_requests"), dict) else {}
-    logs = metrics.get("panel_logs") if isinstance(metrics.get("panel_logs"), dict) else {}
-
-    ratio = None
-    if _numeric(expected) and _numeric(charged) and expected:
-        ratio = round((charged / expected - 1) * 100, 2)
-    value = ratio if ratio is not None else None
-    if _numeric(matched) and matched and _numeric(expected) and _numeric(charged):
-        detail = (f"面板日志匹配 {int(matched)} 条：应计 {expected:.1f}，实际扣费 {charged:.1f}。")
+def _pelican_display(metrics: dict[str, Any], status: str) -> dict[str, Any]:
+    """Report only generation and static structure, never visual quality."""
+    artifact = metrics.get("artifact")
+    artifact = artifact if isinstance(artifact, dict) else {}
+    structure = metrics.get("structure")
+    structure = structure if isinstance(structure, dict) else {}
+    generated = metrics.get("generated") is True
+    complete = generated and structure.get("complete") is True and status == "pass"
+    value_text = "已生成" if complete else "未完成"
+    if complete:
+        detail = "已生成 HTML/SVG，静态结构检查已完成；画面内容与视觉效果需人工查看。"
+    elif generated:
+        detail = "已收到生成内容，但生成流程或静态结构未完成；不形成视觉质量结论。"
     else:
-        detail = summary or "没有可对账的面板日志或价格表。"
-    bad = sorted(key for key, verdict in signals.items() if verdict == "bad")
-    if bad:
-        detail += " 未通过信号：" + "、".join(bad) + "。"
-    declared = metrics.get("declared_multiplier")
-    declared = declared if isinstance(declared, dict) else {}
-    multiplier = declared.get("effective_multiplier")
-    if value is None:
-        # No deviation number to show: say what is missing instead of "未测".
-        if not _numeric(logs.get("total")) or not logs.get("total"):
-            label = "无面板日志，无法对账"
-        elif not _numeric(expected):
-            label = "缺少价格表，无法对账"
-        else:
-            label = "对账数据不足"
-    else:
-        label = "实际扣费 vs 应计"
+        detail = "未完成 HTML/SVG 生成；不形成视觉质量结论。"
+    if metrics.get("requires_scripts") is True:
+        detail += "生成内容包含脚本，预览需隔离执行。"
     return {
-        "title": "隐藏计费偏差", "value": value, "unit": "%" if value is not None else "",
-        "label": label, "placeholder": label if value is None else "",
-        "detail": detail, "status": status,
-        "estimated": False,
+        "title": "鹈鹕骑自行车", "value": None, "value_text": value_text,
+        "unit": "", "label": "生成与结构检查", "placeholder": value_text,
+        "detail": detail, "status": status, "estimated": False,
         "rows": [
-            _row("我方成功请求", ours.get("total"), "次"),
-            _row("面板日志条数", logs.get("total"), "条"),
-            _row("匹配到的账单条数", matched, "条"),
-            _row("应计额度", expected, "quota",
-                 "measured" if _numeric(expected) else "unmeasured"),
-            _row("实际扣费额度", charged, "quota",
-                 "measured" if _numeric(charged) else "unmeasured"),
-            _row("面板声明有效倍率", multiplier, "×",
-                 "measured" if _numeric(multiplier) else "unmeasured"),
+            _row("生成内容", "已收到" if generated else "未收到"),
+            _row("HTML 结构", structure.get("html")),
+            _row("SVG 结构", structure.get("svg")),
+            _row("无代码围栏", structure.get("no_code_fences")),
+            _row("无外部资源", structure.get("no_external_resources")),
+            _row("结构完整", structure.get("complete")),
+            _row("流式完成", metrics.get("stream_complete")),
+            _row("结束原因", metrics.get("finish_reason")),
+            _row("输出大小", metrics.get("output_bytes"), "字节"),
+            _row("原始作品", "可查看" if artifact.get("available") else "不可用"),
+            _row("视觉检查", "需人工查看"),
         ],
     }
 
@@ -595,8 +578,8 @@ def _result_display(raw: dict[str, Any], status: str, summary: str) -> dict[str,
         return _token_audit_display(metrics, status)
     if check_id == "token_inflation":
         return _token_inflation_display(metrics, status)
-    if check_id == "billing":
-        return _billing_display(metrics, status, summary)
+    if check_id == "pelican":
+        return _pelican_display(metrics, status)
     if check_id in {
         "cache", "tools", "web", "knowledge", "thinking",
         "deepseek_official", "kimi_kvv", "vision",
@@ -845,6 +828,14 @@ def public_result(result: Any) -> dict[str, Any]:
     raw = _model_dict(result)
     if not isinstance(raw, dict):
         return {"conclusion": "检查结果不可用。", "summary": "检查结果不可用。"}
+    if str(raw.get("check_id")) in RETIRED_CHECK_IDS:
+        return {}
+    findings = raw.get("findings")
+    if isinstance(findings, list):
+        raw = {**raw, "findings": [finding for finding in findings
+                                  if not isinstance(_model_dict(finding), dict)
+                                  or str(_model_dict(finding).get("check_id"))
+                                  not in RETIRED_CHECK_IDS]}
     status = _status_text(raw.get("status"))
     stored_status = status
     if raw.get("check_id") == "cache":
@@ -927,55 +918,34 @@ def _suite_ids(run: dict[str, Any]) -> list[str]:
     suite = _parse_json(run.get("suite"))
     if not isinstance(suite, list):
         return []
-    return [str(value) for value in suite if str(value) != "panel_sync"]
+    return [str(value) for value in suite
+            if str(value) not in SUITE_ANNOTATIONS | RETIRED_CHECK_IDS]
 
 
-def _billing_cancellation(result: Any) -> dict[str, str] | None:
-    """Recognize absent billing sources, including pre-cancellation history."""
-    raw = _model_dict(result)
-    if not isinstance(raw, dict) or raw.get("check_id") != "billing":
-        return None
-    status = _status_text(raw.get("status"))
-    metrics = _parse_json(raw.get("metrics"))
-    metrics = metrics if isinstance(metrics, dict) else {}
-    error = raw.get("error") or metrics.get("_error")
-    if status in {"error", "fail"} or error not in (None, "", "not_applicable"):
-        return None
-    logs = metrics.get("panel_logs")
-    logs = logs if isinstance(logs, dict) else {}
-    reconciliation = metrics.get("reconciliation")
-    reconciliation = reconciliation if isinstance(reconciliation, dict) else {}
-    # Do not hide actual bills/findings, even when stale metadata claims the
-    # source was absent. Missing counters alone are not evidence of no source.
-    if (raw.get("findings") or logs.get("sample") or metrics.get("log_self_consistency")
-            or any(_numeric(logs.get(key)) and logs[key] > 0
-                   for key in ("total", "usage", "error"))
-            or any(_numeric(reconciliation.get(key)) and reconciliation[key] > 0
-                   for key in ("matched_log_count", "charged_quota_matched"))):
-        return None
-    summary = str(raw.get("summary") or "")
-    explicit = status == "skipped" and (
-        error == "not_applicable" or metrics.get("cancelled") is True)
-    manual = status == "skipped" and "未关联面板实例" in summary and "跳过账单对账" in summary
-    no_logs = (status in {"pass", "warn", "inconclusive", "skipped"}
-               and _numeric(logs.get("total")) and logs["total"] == 0)
-    if not (explicit or manual or no_logs):
-        return None
-    reason = (summary if explicit else
-              "已取消账单对账：未关联可用的面板日志数据源，无法对账。" if manual else
-              "已取消账单对账：无面板日志，无法对账。")
-    return {"check_id": "billing", "title": str(raw.get("title") or "隐藏计费"),
-            "reason": reason}
+def _retired_run_error(error: Any) -> Any:
+    """Drop only check-list errors attributable to retired checks, not outages."""
+    if not isinstance(error, str):
+        return error
+    for prefix in ("检测未完整执行：", "检测项被配置禁用：",
+                   "所选检测项均无可用数据源，已取消：", "unknown check: "):
+        if error.startswith(prefix):
+            ids = error[len(prefix):].split("、")
+            remaining = [check_id for check_id in ids if check_id not in RETIRED_CHECK_IDS]
+            return prefix + "、".join(remaining) if remaining else None
+    return error
 
 
 def public_run(run: Any, results: Any = None) -> dict[str, Any]:
-    """Project a run row and its summary, including legacy stored summaries."""
+    """Project current/history rows without retired checks or stale aggregates.
+
+    All filtering is in memory. Stored results, findings and request/token
+    accounting remain intact for audit; only active checks decide the report.
+    """
     raw_run = _model_dict(run)
     if not isinstance(raw_run, dict):
         raw_run = {}
     raw_summary = _parse_json(raw_run.get("summary"))
     if not isinstance(raw_summary, dict):
-        # RunSummary model instances keep their fields at the top level.
         raw_summary = raw_run
 
     raw_results = results
@@ -983,46 +953,44 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         raw_results = raw_summary.get("checks") or raw_run.get("results") or []
     if not isinstance(raw_results, (list, tuple)):
         raw_results = []
+    parsed_results = [_model_dict(result) for result in raw_results]
+    parsed_results = [item for item in parsed_results if isinstance(item, dict)]
+    raw_suite = _parse_json(raw_run.get("suite"))
+    suite_known = isinstance(raw_suite, list)
     cancelled = raw_summary.get("cancelled_checks")
-    cancelled_by_id = {str(item.get("check_id")): dict(item) for item in cancelled
-                       if isinstance(item, dict) and item.get("check_id")} \
-        if isinstance(cancelled, list) else {}
-    for result in raw_results:
-        item = _model_dict(result)
-        cancellation = _billing_cancellation(item)
-        if cancellation:
-            cancelled_by_id["billing"] = cancellation
-        elif isinstance(item, dict) and item.get("check_id") == "billing":
-            # An actual result wins over stale cancellation metadata.
-            cancelled_by_id.pop("billing", None)
+    cancelled = cancelled if isinstance(cancelled, list) else []
+    retired_removed = (
+        any(str(item.get("check_id")) in RETIRED_CHECK_IDS for item in parsed_results)
+        or any(str(value) in RETIRED_CHECK_IDS for value in
+               (raw_suite if suite_known else []))
+        or any(isinstance(item, dict) and str(item.get("check_id")) in RETIRED_CHECK_IDS
+               for item in cancelled)
+    )
+    cancelled_by_id = {
+        str(item["check_id"]): dict(item) for item in cancelled
+        if isinstance(item, dict) and item.get("check_id")
+        and str(item["check_id"]) not in RETIRED_CHECK_IDS | SUITE_ANNOTATIONS
+    }
     cancelled_checks = list(cancelled_by_id.values())
     cancelled_ids = set(cancelled_by_id)
-    checks = []
-    for result in raw_results:
-        item = _model_dict(result)
-        if isinstance(item, dict) and str(item.get("check_id")) in cancelled_ids:
-            continue
-        checks.append(public_result(result))
-    cards = [
-        {**item["display"], "check_id": item.get("check_id")}
-        for item in checks if isinstance(item.get("display"), dict)
-    ]
+    checks = [public_result(item) for item in parsed_results
+              if str(item.get("check_id")) not in
+              RETIRED_CHECK_IDS | SUITE_ANNOTATIONS | cancelled_ids]
+    cards = [{**item["display"], "check_id": item.get("check_id")}
+             for item in checks if isinstance(item.get("display"), dict)]
     cache_reclassified = any(
         item.get("check_id") == "cache" and item.get("stored_status") is not None
         and item["stored_status"] != item.get("status") for item in checks
     )
+    projection_changed = retired_removed or cache_reclassified or bool(cancelled_checks)
 
-    suite = _suite_ids(raw_run)
-    # Cancelled sources have no verdict and do not count as missing coverage.
-    if cancelled_ids:
-        suite = [check_id for check_id in suite if check_id not in cancelled_ids]
-    suite_known = bool(suite)
+    suite = [check_id for check_id in _suite_ids(raw_run) if check_id not in cancelled_ids]
     statuses = [str(item.get("status") or "inconclusive") for item in checks]
     completed = sum(status not in {"error", "skipped"} for status in statuses)
     errors = sum(status == "error" for status in statuses)
     skipped = sum(status == "skipped" for status in statuses)
     present = {item.get("check_id") for item in checks}
-    missing = max(0, len(set(suite) - present))
+    missing = len(set(suite) - present)
     coverage = {
         "known": suite_known,
         "requested": len(suite) if suite_known else None,
@@ -1034,21 +1002,23 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
 
     run_status = str(_enum_value(raw_run.get("status") or raw_summary.get("status") or "done"))
     stored_status = run_status
-    run_error = raw_run.get("error") or raw_summary.get("error")
-    if (cancelled_checks and run_status == RunStatus.PARTIAL.value
-            and suite_known and not (errors or skipped or missing or run_error)):
-        # Old manual targets were marked partial solely for skipped billing.
-        # Correct only the projection, not the persisted historical record.
+    raw_error = raw_run.get("error") or raw_summary.get("error")
+    run_error = _retired_run_error(raw_error) if retired_removed else raw_error
+    if (projection_changed and suite_known and not (errors or skipped or missing or run_error)
+            and (run_status == RunStatus.PARTIAL.value
+                 or (run_status == RunStatus.FAILED.value and raw_error and not run_error))):
+        # A removed check may be the only reason for a historical partial/error.
+        # Unattributed failures, outages and explicit cancellation stay incomplete.
         run_status = RunStatus.DONE.value
     canceled = run_status in {RunStatus.CANCELED.value, "cancelled"}
-    incomplete = canceled or run_status in {RunStatus.FAILED.value, "error"} \
-        or not suite or bool(errors or missing) \
+    incomplete = (
+        canceled or run_status not in {RunStatus.DONE.value, RunStatus.PARTIAL.value}
+        or not suite_known or bool(errors or missing or run_error)
         or bool(skipped and run_status != RunStatus.PARTIAL.value)
+    )
     raw_overall = str(_enum_value(raw_summary.get("overall_status") or "inconclusive"))
     stored_overall = raw_overall
-    if (cancelled_checks or cache_reclassified) and not incomplete and not run_error:
-        # Only invalidate an old aggregate when a known projection changed its
-        # inputs. Other checks' historical verdicts remain authoritative.
+    if projection_changed and not incomplete:
         raw_overall = next((value for value in ("fail", "warn", "inconclusive")
                             if value in statuses), "pass")
     if incomplete:
@@ -1057,8 +1027,14 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
             conclusion = f"运行已取消，结果不完整（已完成 {completed} 项）。"
         elif not suite_known:
             conclusion = f"检测范围未知：缺少原始套件信息，仅保留 {completed} 项结果，不能确认完整覆盖。"
+        elif not suite and not checks:
+            conclusion = "没有剩余检测结果，无法形成结论；本次运行未完成。"
         else:
             conclusion = f"运行未完成（已完成 {completed}/{len(suite)} 项，错误 {errors} 项，跳过 {skipped} 项）。"
+    elif not suite and not checks:
+        # In particular, an old billing-only report must not become a green pass.
+        overall = CheckStatus.INCONCLUSIVE.value
+        conclusion = "没有剩余检测结果，无法形成结论；未执行任何当前检测项。"
     else:
         overall = raw_overall
         if "fail" in statuses:
@@ -1075,8 +1051,7 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
                           "检测已完成；各项数值、差异与缺项见下方结果。")
         else:
             conclusion = (raw_summary.get("conclusion")
-                          if overall == raw_overall and not cancelled_checks
-                          and not cache_reclassified else "")
+                          if overall == raw_overall and not projection_changed else "")
             if not isinstance(conclusion, str) or not conclusion or _SCORE_TEXT.search(conclusion):
                 conclusion = {
                     "pass": "检测已完成，未发现已验证的未通过项。",
@@ -1088,12 +1063,13 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         conclusion = _secret(conclusion)
 
     if cancelled_checks:
-        # Cancelled items are excluded from coverage, but the page must still
-        # say which checks were dropped and why.
         detail = "；".join(
             f"{_secret(str(item.get('title') or item.get('check_id') or ''))}"
             f"：{_secret(str(item.get('reason') or ''))}"
             for item in cancelled_checks)
+        # Do not repeat the same note when projecting an already public report.
+        if "（已取消不适用的检测项 — " in conclusion:
+            conclusion = conclusion.split("（已取消不适用的检测项 — ", 1)[0]
         conclusion += f"（已取消不适用的检测项 — {detail}）"
 
     report_summary = {
@@ -1107,9 +1083,7 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         "cards": cards,
         "requests_used": raw_summary.get("requests_used", raw_run.get("requests_used", 0)) or 0,
         "tokens_used": raw_summary.get("tokens_used", raw_run.get("tokens_used", 0)) or 0,
-        "error": raw_summary.get("error", raw_run.get("error")),
-        # Keep the watchdog record (aborts, recovery canaries, proxy bypass) in
-        # the exported report: it explains a blip that the run survived.
+        "error": run_error,
         "upstream_health": raw_summary.get("upstream_health") or {},
         "cancelled_checks": cancelled_checks,
     }
@@ -1117,9 +1091,21 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         report_summary["stored_overall_status"] = stored_overall
     clean_run = public_report({key: value for key, value in raw_run.items()
                                if key not in {"summary", "results"}})
+    if "suite" in raw_run:
+        clean_run["suite"] = suite
     if run_status != stored_status:
         clean_run["stored_status"] = stored_status
+    if "status" in raw_run or run_status != stored_status:
         clean_run["status"] = run_status
+    if "error" in raw_run:
+        clean_run["error"] = run_error
+    for key in ("checks", "cards", "cancelled_checks", "overall_status", "conclusion", "coverage"):
+        if key in clean_run:
+            clean_run[key] = public_report(report_summary[key])
+    if isinstance(clean_run.get("findings"), list):
+        clean_run["findings"] = [item for item in clean_run["findings"]
+                                 if not isinstance(item, dict)
+                                 or str(item.get("check_id")) not in RETIRED_CHECK_IDS]
     clean_run["summary"] = public_report(report_summary)
     return clean_run
 

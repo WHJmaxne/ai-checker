@@ -105,7 +105,7 @@ DEFAULTS: dict[str, Any] = {
     "checks": {
         # Per-check switches. `enabled: false` removes the check from default
         # runs and reports it as skipped when explicitly requested.
-        # Core suite: 指纹 / 注入 / token / 缓存 / 计费 / 能力.
+        # Core suite: 指纹 / 注入 / token / 缓存 / 能力.
         "fingerprint": {"enabled": True},
         "injection": {"enabled": True, "system_prompt_probe": True},
         "token_audit": {
@@ -115,7 +115,6 @@ DEFAULTS: dict[str, Any] = {
             "cache_probe": False,
         },
         "cache": {"enabled": True},
-        "billing": {"enabled": True},
         "iq": {"enabled": True},
         # Extended suite (opt-in via the `full` preset or an explicit suite).
         "identity": {"enabled": True},
@@ -132,6 +131,7 @@ DEFAULTS: dict[str, Any] = {
         "deepseek_official": {"enabled": True},
         "kimi_kvv": {"enabled": True},
         "vision": {"enabled": True},
+        "pelican": {"enabled": True, "max_tokens": 16384},
     },
     "thresholds": {
         # Token accounting tolerance (fraction of local token count).
@@ -148,14 +148,6 @@ DEFAULTS: dict[str, Any] = {
         "alpha": 0.05,
         # Minimum confidence for a probe to be trusted.
         "min_probe_confidence": 0.55,
-    },
-    "billing": {
-        # Optional exchange: quota units -> currency. QuotaPerUnit matches
-        # new-api default ($1 == 500000 quota).
-        "quota_per_unit": 500000,
-        "currency": "USD",
-        # Tolerance for reconciled cost (fraction).
-        "cost_delta_tolerance": 0.15,
     },
     "judge": {
         # Optional LLM judge for open-ended grading. When empty, only

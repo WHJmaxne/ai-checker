@@ -245,71 +245,48 @@ def test_anthropic_protocol_probes_work(env, mock_server):
     assert metrics.get("repeats", {}).get("success_rate", 0) > 0.5
 
 
-# ----------------------------------------------------------- billing/panel
-def test_newapi_adapter_and_billing_check(env, mock_server):
+# ----------------------------------------------------------- panel adapters
+
+def test_newapi_adapter_logs_and_pricing_remain_available(env, mock_server):
     cfg, store, engine = env
     mock_upstream.set_mode("healthy")
     instance_id = store.upsert_instance(
         kind="new-api", base_url=MOCK_URL, title="mock new-api", version="v0.9",
-        source="manual", confidence=0.9,
-        evidence=[], meta={"username": "root", "password": "123456"})
-    channels = None
+        source="manual", confidence=0.9, evidence=[], meta={})
 
-    async def sync() -> list:
+    async def sync():
         from aichecker.adapters import adapter_for
-        adapter = adapter_for("new-api", MOCK_URL, username="root", password="123456")
-        async with adapter:
-            return await adapter.list_channels()
+        async with adapter_for("new-api", MOCK_URL, username="root", password="123456") as adapter:
+            return (await adapter.list_channels(), await adapter.recent_logs(limit=10),
+                    await adapter.pricing_snapshot())
 
-    channels = asyncio.run(sync())
+    channels, logs, pricing = asyncio.run(sync())
     assert len(channels) == 2
-    assert any("gpt-4o-mini" in c.models for c in channels)
+    assert any("gpt-4o-mini" in channel.models for channel in channels)
     for channel in channels:
         payload = channel.model_dump()
         remote_id = payload.pop("remote_id")
         store.upsert_channel(instance_id, remote_id, **payload)
     assert len(store.list_channels(instance_id)) == 2
-
-    target_id = store.add_target(
-        name="mock-billing", protocol="openai_chat", base_url=MOCK_URL,
-        api_key="sk-test", model="gpt-4o-mini", declared_model="gpt-4o-mini",
-        instance_id=instance_id, channel_id=store.list_channels(instance_id)[0]["id"])
-    run_id = asyncio.run(engine.run_and_wait(
-        target_id, ["billing"], adapter_creds={"username": "root", "password": "123456"},
-        timeout_s=180))
-    run = store.get_run(run_id)
-    results = {r["check_id"]: r for r in store.list_results(run_id)}
-    billing = results.get("billing")
-    assert billing is not None and billing["status"] != "error", billing
-    metrics = billing.get("metrics") or {}
-    assert metrics.get("panel_logs", {}).get("total") == 2
-    assert metrics.get("pricing", {}).get("model_ratios", {}).get("gpt-4o-mini")
-    # mock logs carry their own ratios -> self-consistency must be verified
-    self_checks = metrics.get("log_self_consistency") or []
-    assert self_checks and all(abs(c["ratio"] - 1.0) < 0.15 for c in self_checks), self_checks
+    assert len(logs) == 2
+    assert pricing.get("model_ratios", {}).get("gpt-4o-mini")
+    assert all(log.get("ratios") for log in logs)
 
 
-def test_billing_inflation_is_detected(env, mock_server):
-    """Logs charged 3x their own ratio math -> 凭空高额扣费 must be flagged."""
-    cfg, store, engine = env
-    mock_upstream.set_mode("billing_inflate")
-    from aichecker.adapters import adapter_for
-    instance_id = store.upsert_instance(
-        kind="new-api", base_url=MOCK_URL, title="mock new-api", version="v0.9",
-        source="manual", confidence=0.9, evidence=[], meta={})
-    target_id = store.add_target(
-        name="mock-billing-inflate", protocol="openai_chat", base_url=MOCK_URL,
-        api_key="sk-test", model="gpt-4o-mini", declared_model="gpt-4o-mini",
-        instance_id=instance_id)
-    run_id = asyncio.run(engine.run_and_wait(
-        target_id, ["billing"], adapter_creds={"username": "root", "password": "123456"},
-        timeout_s=180))
-    results = {r["check_id"]: r for r in store.list_results(run_id)}
-    findings = store.list_findings(run_id=run_id, limit=200)
-    billing = results.get("billing")
-    assert billing and billing["status"] == "fail", billing
-    assert any("自证扣费高于" in f["title"] for f in findings), [f["title"] for f in findings]
-    mock_upstream.set_mode("healthy")
+def test_old_billing_only_suite_does_not_contact_panel_or_model(env, monkeypatch):
+    from aichecker.engine import runner
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("retired-only suite must not initialize an upstream client")
+
+    monkeypatch.setattr(runner, "ProbeClient", forbidden)
+    run, results, findings = run_suite(env, ["panel_sync", "billing"])
+    assert run["suite"] == []
+    assert run["status"] == "failed"
+    assert run["summary"]["overall_status"] == "error"
+    assert "套件为空" in run["error"]
+    assert run["requests_used"] == 0
+    assert not results and not findings
 
 
 # --------------------------------------------------------------- discovery
@@ -450,26 +427,18 @@ def test_sub2api_jwt_login(env, mock_server, sub2api_surface):
     assert len(channels) == 2
 
 
-def test_sub2api_billing_inflation_from_usage_logs(env, mock_server, sub2api_surface):
-    """The panel's own usage_logs (actual_cost vs cost) must be reconcilable."""
-    cfg, store, engine = env
+def test_sub2api_usage_logs_and_pricing_remain_available(env, mock_server, sub2api_surface):
+    from aichecker.adapters import adapter_for
+
+    async def read():
+        async with adapter_for("sub2api", MOCK_URL,
+                               admin_key=mock_upstream.MOCK_ADMIN_KEY) as adapter:
+            return await adapter.recent_logs(limit=10), await adapter.pricing_snapshot()
+
     mock_upstream.set_mode("healthy")
-    instance_id = store.upsert_instance(
-        kind="sub2api", base_url=MOCK_URL, title="mock sub2api", version="1.4.2",
-        source="manual", confidence=0.9, evidence=[], meta={})
-    target_id = store.add_target(
-        name="mock-sub2api", protocol="openai_chat", base_url=MOCK_URL,
-        api_key="sk-test", model="claude-sonnet-4-5",
-        declared_model="claude-sonnet-4-5", instance_id=instance_id)
-    run_id = asyncio.run(engine.run_and_wait(
-        target_id, ["billing"],
-        adapter_creds={"admin_key": mock_upstream.MOCK_ADMIN_KEY}, timeout_s=180))
-    results = {r["check_id"]: r for r in store.list_results(run_id)}
-    billing = results.get("billing")
-    assert billing is not None and billing["status"] != "error", billing
-    metrics = billing.get("metrics") or {}
-    assert metrics.get("panel_logs", {}).get("total") == 1
-    assert metrics.get("pricing", {}).get("source") == "sub2api"
+    logs, pricing = asyncio.run(read())
+    assert len(logs) == 1
+    assert pricing.get("source") == "sub2api"
 
 
 @pytest.fixture()
@@ -479,57 +448,24 @@ def sub2api_surface():
     mock_upstream.STATE["sub2api_surface"] = False
 
 
-# ------------------------------- same-machine, credential-free billing path
-def test_billing_via_sqlite_without_credentials(env, mock_server, tmp_path):
-    """new-api DB on disk + no admin account: pricing from the `options` table,
-    logs with their own ratios, full reconciliation — all without any HTTP."""
+# ------------------------------- same-machine, credential-free adapter path
+@pytest.mark.parametrize("quota_multiplier", [1.0, 3.0])
+def test_adapter_sqlite_logs_and_pricing_need_no_credentials(env, tmp_path, quota_multiplier):
+    """Billing retirement must not remove generic read-only adapter data."""
+    from aichecker.adapters import adapter_for
     from test_db_lane import make_newapi_db
 
-    cfg, store, engine = env
-    db = make_newapi_db(tmp_path / "one-api.db")
-    # the panel HTTP address is unreachable on purpose: only the DB matters
-    instance_id = store.upsert_instance(
-        kind="new-api", base_url="http://127.0.0.1:39999", title="offline panel",
-        version="v0.9", source="db-file", confidence=0.8, evidence=[],
-        meta={"db_path": str(db)})
-    target_id = store.add_target(
-        name="sqlite-billing", protocol="openai_chat", base_url="http://127.0.0.1:39999",
-        api_key="sk-test", model="gpt-4o-mini", declared_model="gpt-4o-mini",
-        instance_id=instance_id)
-    run_id = asyncio.run(engine.run_and_wait(target_id, ["billing"], None, None,
-                                             timeout_s=120))
-    results = {r["check_id"]: r for r in store.list_results(run_id)}
-    billing = results.get("billing")
-    assert billing and billing["status"] != "error", billing
-    metrics = billing["metrics"]
-    assert metrics["panel_logs"]["total"] == 2
-    assert metrics["pricing"]["source"] == "new-api:options-table"
-    assert metrics["our_requests"]["total"] == 0          # we sent nothing
-    self_checks = metrics["log_self_consistency"]
-    assert self_checks and all(abs(c["ratio"] - 1.0) < 0.05 for c in self_checks)
+    db = make_newapi_db(tmp_path / "one-api.db", quota_multiplier=quota_multiplier)
 
+    async def read():
+        async with adapter_for("new-api", "http://127.0.0.1:39999", db_path=str(db)) as adapter:
+            return await adapter.recent_logs(limit=10), await adapter.pricing_snapshot()
 
-def test_billing_via_sqlite_detects_inflated_charges(env, mock_server, tmp_path):
-    """Same path, but the panel charged 3x its own ratio math."""
-    from test_db_lane import make_newapi_db
-
-    cfg, store, engine = env
-    db = make_newapi_db(tmp_path / "inflated.db", quota_multiplier=3.0)
-    instance_id = store.upsert_instance(
-        kind="new-api", base_url="http://127.0.0.1:39999", title="offline panel",
-        version="v0.9", source="db-file", confidence=0.8, evidence=[],
-        meta={"db_path": str(db)})
-    target_id = store.add_target(
-        name="sqlite-billing-inflated", protocol="openai_chat",
-        base_url="http://127.0.0.1:39999", api_key="sk-test", model="gpt-4o-mini",
-        declared_model="gpt-4o-mini", instance_id=instance_id)
-    run_id = asyncio.run(engine.run_and_wait(target_id, ["billing"], None, None,
-                                             timeout_s=120))
-    results = {r["check_id"]: r for r in store.list_results(run_id)}
-    findings = store.list_findings(run_id=run_id, limit=100)
-    billing = results.get("billing")
-    assert billing and billing["status"] == "fail", billing
-    assert any("自证扣费高于" in f["title"] for f in findings), [f["title"] for f in findings]
+    logs, pricing = asyncio.run(read())
+    assert len(logs) == 2
+    assert pricing["source"] == "new-api:options-table"
+    assert all(log.get("ratios") for log in logs)
+    assert all(log["quota"] > 0 for log in logs)
 
 
 # ------------------------------------------------- new-api user-scope path
@@ -562,11 +498,35 @@ def test_newapi_user_scope_fallback(env, mock_server):
 
 
 # ------------------------------------------------------- core / extended suites
+@pytest.mark.parametrize("protocol,model", [
+    ("openai_chat", "gpt-4o-mini"),
+    ("anthropic_messages", "claude-sonnet-4-5"),
+])
+def test_pelican_generates_stored_artifact_over_both_protocols(env, mock_server, protocol, model):
+    _, store, _ = env
+    run, results, findings = run_suite(env, ["pelican"], protocol=protocol, model=model)
+    assert run["status"] == "done", run.get("error")
+    result = results["pelican"]
+    assert result["status"] == "pass", result
+    assert result["score"] is None
+    metrics = result["metrics"]
+    assert metrics["generated"] is True
+    assert metrics["stream_complete"] is True
+    assert metrics["artifact"]["available"] is True
+    artifact = store.get_artifact(run["id"], "pelican", metrics["artifact"]["id"])
+    assert artifact["content"] == mock_upstream.PELICAN_HTML
+    assert metrics["output_bytes"] == len(mock_upstream.PELICAN_HTML.encode("utf-8"))
+    assert run["requests_used"] == result["requests_used"] == 1
+    assert run["tokens_used"] == result["tokens_used"] > 0
+    assert len(store.list_probe_records(run["id"])) == 1
+    assert not findings
+
+
 def test_core_default_suite_completes_with_small_budget(env, mock_server):
     from aichecker.checks import default_suite
     cfg, store, engine = env
     assert default_suite() == [
-        "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+        "fingerprint", "injection", "token_audit", "cache", "iq",
     ]
     mock_upstream.set_mode("healthy")
     tid = store.add_target(name="default-core", protocol="openai_chat", base_url=MOCK_URL,
@@ -574,11 +534,9 @@ def test_core_default_suite_completes_with_small_budget(env, mock_server):
     rid = asyncio.run(engine.run_and_wait(tid, timeout_s=120))
     run = store.get_run(rid)
     results = {r["check_id"]: r for r in store.list_results(rid)}
-    # No panel data source: cancel billing rather than retaining an untested
-    # card. The remaining core checks still run to completion.
     assert run["status"] == "done"
-    assert set(results) == set(default_suite()) - {"billing"}
-    assert [item["check_id"] for item in run["summary"]["cancelled_checks"]] == ["billing"]
+    assert set(results) == set(default_suite())
+    assert not run["summary"]["cancelled_checks"]
     assert run["summary"]["coverage"]["requested"] == 5
     assert all(r["status"] != "error" for r in results.values()), {
         cid: r["summary"] for cid, r in results.items() if r["status"] == "error"}
@@ -621,7 +579,7 @@ def test_all_checks_remain_available_explicitly(env, mock_server):
     run, results, _ = run_suite(env, suite, mode="healthy", tier="mid")
     assert run["status"] in {"done", "partial", "failed"}, run.get("error")
     cancelled = {item["check_id"] for item in run["summary"]["cancelled_checks"]}
-    assert cancelled == {"billing"}
+    assert cancelled == set()
     assert set(results) == set(suite) - cancelled
     errors = {cid: r["summary"] for cid, r in results.items() if r["status"] == "error"}
     assert not errors, errors

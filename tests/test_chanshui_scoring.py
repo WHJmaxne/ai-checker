@@ -45,3 +45,43 @@ def test_provider_scores_count_only_hard_observed_checks():
     }}}
     assert section_points("deepseek_official", deepseek, "warn", "deepseek-chat") == (
         1, 2, True, True)
+
+
+def test_pelican_and_retired_billing_probes_do_not_affect_stream_integrity():
+    from aichecker.engine.chanshui import _integrity_report
+
+    non_integrity_probes = [
+        {"purpose": "pelican:generate", "ok": True, "stream_complete": True,
+         "payload": {"stream": True}},
+        {"purpose": "billing:legacy", "ok": True, "stream_complete": True,
+         "payload": {"stream": True}},
+    ]
+    empty = _integrity_report({}, "test-model", "openai_chat", set(), [])
+    pelican_only = _integrity_report({}, "test-model", "openai_chat", {"pelican"},
+                                    non_integrity_probes)
+    assert pelican_only == empty
+    assert pelican_only["score"] is None
+    standard = {"purpose": "token_audit:stream", "ok": True,
+                "stream_complete": False, "payload": {"stream": True}}
+    baseline = _integrity_report({}, "test-model", "openai_chat", {"token_audit"}, [standard])
+    mixed = _integrity_report({}, "test-model", "openai_chat", {"token_audit", "pelican"},
+                              [*non_integrity_probes, standard])
+    assert mixed == baseline
+    assert mixed["score"] == 0
+
+
+def test_pelican_legacy_section_has_no_score_and_keeps_total_unchanged():
+    from aichecker.engine.chanshui import chanshui_report
+
+    tools = {"check_id": "tools", "status": "pass", "metrics": {"tool_verdict": "pass"}}
+    pelican = {"check_id": "pelican", "status": "pass", "score": 100,
+               "metrics": {"generated": True, "structure": {"complete": True},
+                           "manual_visual_review": True}}
+    baseline = chanshui_report({"suite": ["tools"], "status": "done"}, [tools])
+    mixed = chanshui_report({"suite": ["tools", "pelican"], "status": "done"}, [tools, pelican],
+                           [{"purpose": "pelican:generate", "ok": True, "stream_complete": True}])
+    assert mixed["verdict"]["total"] == baseline["verdict"]["total"]
+    assert mixed["verdict"]["integrity"] == baseline["verdict"]["integrity"]
+    assert "score" not in mixed["verdict"]["pelican"]
+    assert "score" not in mixed["verdict"]["sections"]["pelican"]
+    assert mixed["verdict"]["pelican"]["display"]["value"] is None

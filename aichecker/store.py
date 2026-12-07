@@ -6,6 +6,7 @@ reference profiles.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import sqlite3
@@ -14,6 +15,8 @@ from contextlib import contextmanager
 from typing import Any, Iterable, Iterator
 
 from .config import Config, load_config
+
+MAX_ARTIFACT_BYTES = 1024 * 1024
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -101,6 +104,17 @@ CREATE TABLE IF NOT EXISTS results (
     created_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 1048576),
+    sha256 TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER,
@@ -166,6 +180,7 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 
 CREATE INDEX IF NOT EXISTS idx_results_run ON results(run_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(run_id, check_id, id);
 CREATE INDEX IF NOT EXISTS idx_findings_run ON findings(run_id);
 CREATE INDEX IF NOT EXISTS idx_probe_run ON probe_records(run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_target ON runs(target_id);
@@ -522,6 +537,50 @@ class Store:
             row = self.query_one("SELECT COUNT(*) AS total FROM runs")
         return int((row or {}).get("total") or 0)
 
+    # -- generated artifacts --------------------------------------------
+    def add_artifact(self, run_id: int, check_id: str, content: str, *,
+                     content_type: str = "text/html; charset=utf-8") -> int:
+        """Store original, untrusted generated text without modifying it.
+
+        Artifacts are intentionally separate from JSON metrics/evidence and
+        generic redaction. Callers must never serve this text as active HTML
+        on the application's origin. The byte cap rejects, never truncates.
+        """
+        if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
+            raise ValueError("artifact run_id must be a positive integer")
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise ValueError("artifact check_id must be nonempty")
+        if not isinstance(content, str):
+            raise TypeError("artifact content must be text")
+        encoded = content.encode("utf-8")
+        if not encoded or len(encoded) > MAX_ARTIFACT_BYTES:
+            raise ValueError(f"artifact must contain 1..{MAX_ARTIFACT_BYTES} UTF-8 bytes")
+        return self.execute(
+            "INSERT INTO artifacts(run_id, check_id, content_type, content, bytes,"
+            " sha256, created_at) VALUES(?,?,?,?,?,?,?)",
+            (run_id, check_id, content_type, content, len(encoded),
+             hashlib.sha256(encoded).hexdigest(), time.time()),
+        )
+
+    def get_artifact(self, run_id: int, check_id: str,
+                     artifact_id: int) -> dict[str, Any] | None:
+        """Read one artifact only when all scope keys match.
+
+        Do not use ``query_one`` here: its convenience JSON decoding would
+        alter an original response that happened to begin with ``[`` or ``{``.
+        """
+        sql = "SELECT * FROM artifacts WHERE run_id=? AND check_id=? AND id=?"
+        params = (run_id, check_id, artifact_id)
+        try:
+            with self.conn() as con:
+                row = con.execute(sql, params).fetchone()
+        except sqlite3.OperationalError as exc:
+            if not self._reinit_if_missing_schema(exc):
+                raise
+            with self.conn() as con:
+                row = con.execute(sql, params).fetchone()
+        return dict(row) if row is not None else None
+
     # -- results / findings ---------------------------------------------
     def add_result(self, run_id: int, check_id: str, title: str, status: str,
                    score: float | None, confidence: float, summary: str,
@@ -557,10 +616,13 @@ class Store:
         )
 
     def list_findings(self, run_id: int | None = None, limit: int | None = 500,
-                      severity: str | None = None, offset: int = 0) -> list[dict[str, Any]]:
+                      severity: str | None = None, offset: int = 0, *,
+                      include_retired: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM findings"
         params: list[Any] = []
-        where = []
+        # Retire only this check, not the shared billing category. Filtering
+        # belongs in SQL so page sizes and totals stay consistent.
+        where = [] if include_retired else ["COALESCE(check_id, '') != 'billing'"]
         if run_id is not None:
             where.append("run_id=?")
             params.append(run_id)
@@ -579,10 +641,11 @@ class Store:
         return self.query(sql, tuple(params))
 
     def count_findings(self, run_id: int | None = None,
-                       severity: str | None = None) -> int:
+                       severity: str | None = None, *,
+                       include_retired: bool = False) -> int:
         sql = "SELECT COUNT(*) AS total FROM findings"
         params: list[Any] = []
-        where = []
+        where = [] if include_retired else ["COALESCE(check_id, '') != 'billing'"]
         if run_id is not None:
             where.append("run_id=?")
             params.append(run_id)

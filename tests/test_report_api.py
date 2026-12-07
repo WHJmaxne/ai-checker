@@ -4,6 +4,7 @@ import importlib
 import json
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from aichecker.config import Config, DEFAULTS
@@ -32,16 +33,23 @@ def test_core_preset_and_check_catalog(api):
     client, _, _, _ = api
     catalog = client.get("/api/checks").json()
     assert catalog["default_suite"] == [
-        "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+        "fingerprint", "injection", "token_audit", "cache", "iq",
     ]
     assert {c["check_id"] for c in catalog["checks"] if c["default_suite"]} == set(catalog["default_suite"])
     preset = next(p for p in client.get("/api/presets").json()["presets"] if p["id"] == "core")
     assert preset["suite"] == catalog["default_suite"]
     assert preset["options"]["max_requests"] == 80
+    assert "billing" not in {check["check_id"] for check in catalog["checks"]}
+    pelican = next(check for check in catalog["checks"] if check["check_id"] == "pelican")
+    assert pelican["default_suite"] is False
+    assert pelican["title"] == "鹈鹕骑自行车"
+    full = next(p for p in client.get("/api/presets").json()["presets"] if p["id"] == "full")
+    assert "pelican" in full["suite"] and "billing" not in full["suite"]
 
 
 @pytest.mark.parametrize("payload", [
     {"suite": []}, {"suite": "iq"}, {"suite": ["not-a-check"]}, {"suite": [1]},
+    {"suite": ["billing"]},
     {"overrides": []}, {"overrides": {"max_requests": 0}},
     {"overrides": {"max_requests": True}}, {"overrides": {"max_tokens": -2}},
     {"preset": "not-a-preset"},
@@ -52,6 +60,14 @@ def test_invalid_run_is_rejected_before_start(api, payload):
     response = client.post(f"/api/targets/{tid}/run", json=payload)
     assert response.status_code == 400, response.text
     assert store.list_runs() == []
+
+
+def test_legacy_mixed_suite_drops_retired_check_before_validation(api):
+    _, _, _, module = api
+    suite, options = module._run_options({"suite": ["billing", "iq", "iq"]})
+    assert suite == ["iq"] and options == {}
+    with pytest.raises(HTTPException, match="所选检测项已移除"):
+        module._run_options({"suite": ["billing"]})
 
 
 @pytest.mark.parametrize("fields", [
@@ -268,3 +284,46 @@ def test_cache_history_is_reprojected_consistently_without_rewriting_database(
 
     assert (store.get_run(rid), store.list_results(rid),
             store.list_findings(run_id=rid)) == before
+
+
+def test_retired_billing_is_hidden_before_pagination_without_deleting_history(api):
+    client, store, _, _ = api
+    tid = target(store)
+    rid = store.create_run(tid, ["billing", "iq"], {})
+    store.add_result(rid, "billing", "隐藏计费", "fail", None, 0.9,
+                     "旧账单发现", {"panel_logs": {"total": 8}}, 1)
+    store.add_result(rid, "iq", "能力验证", "pass", None, 0.9,
+                     "能力检查通过。", {}, 1)
+    store.update_run(rid, status="done", summary={
+        "overall_status": "fail", "conclusion": "旧账单发现",
+        "checks": store.list_results(rid),
+    })
+    for index in range(5):
+        store.add_finding(rid, tid, None, "billing", "high", "billing",
+                          f"旧账单发现 {index}", "historical", {})
+        store.add_finding(rid, tid, None, "token_audit", "high", "billing",
+                          f"用量发现 {index}", "must stay visible", {})
+    before = deepcopy((store.get_run(rid), store.list_results(rid),
+                       store.query("SELECT * FROM findings ORDER BY id")))
+
+    ids = []
+    for page in range(1, 4):
+        payload = client.get(f"/api/runs/{rid}/findings", params={
+            "page": page, "page_size": 2,
+        }).json()
+        assert payload["total"] == 5
+        assert payload["pages"] == 3
+        assert all(row["check_id"] == "token_audit" for row in payload["findings"])
+        ids.extend(row["id"] for row in payload["findings"])
+    assert len(set(ids)) == 5
+    listing = client.get("/api/findings", params={"page_size": 2}).json()
+    assert listing["total"] == 5
+    for path in (f"/api/runs/{rid}", f"/api/runs/{rid}/export"):
+        payload = client.get(path).json()
+        assert [result["check_id"] for result in payload["results"]] == ["iq"]
+        assert payload["run"]["summary"]["overall_status"] == "pass"
+        assert all(finding["check_id"] != "billing" for finding in payload["findings"])
+    compatible = client.get(f"/api/runs/{rid}/chanshui").json()["report"]
+    assert "billing" not in compatible["verdict"]
+    assert (store.get_run(rid), store.list_results(rid),
+            store.query("SELECT * FROM findings ORDER BY id")) == before

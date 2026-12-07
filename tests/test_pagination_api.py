@@ -116,6 +116,55 @@ def test_runs_pages_are_stable_and_legacy_limit_is_unchanged(api):
         assert client.get("/api/runs", params=params).status_code == 422
 
 
+def test_target_history_filters_before_paging_and_survives_target_changes(api):
+    client, store, _ = api
+    targets = [store.add_target(
+        name=f"same-upstream-{index}", base_url="https://upstream.example/v1",
+        model="same-model", api_key=f"history-private-key-{index}",
+    ) for index in range(3)]
+    expected = {target_id: [] for target_id in targets}
+    for index in range(13):
+        target_id = targets[index % 2]
+        run_id = store.create_run(target_id, ["iq"], {})
+        store.update_run(run_id, status="done", summary={"overall_status": "pass"})
+        expected[target_id].append(run_id)
+
+    selected = targets[0]
+    collected = []
+    for page in range(1, 5):
+        response = client.get("/api/runs", params={
+            "target_id": selected, "page": page, "page_size": 2,
+        })
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["total"] == 7
+        assert payload["pages"] == 4
+        assert all(run["target_id"] == selected for run in payload["runs"])
+        collected.extend(run["id"] for run in payload["runs"])
+        assert "history-private-key" not in response.text
+    assert collected == list(reversed(expected[selected]))
+
+    store.update_target(selected, name="renamed", model="new-model",
+                        base_url="https://new.example/v1", api_key="updated-private-key")
+    assert client.get("/api/runs", params={"target_id": selected}).json()["runs"][0]["id"] == collected[0]
+    store.delete_target(selected)
+    deleted = client.get("/api/runs", params={
+        "target_id": selected, "page": 999, "page_size": 2,
+    }).json()
+    assert deleted["total"] == 7 and deleted["page"] == 4
+    detail = client.get(f"/api/runs/{collected[0]}").json()
+    assert detail["target"] is None
+    assert detail["run"]["target_id"] == selected
+    for target_id in (targets[2], 999999):
+        empty = client.get("/api/runs", params={
+            "target_id": target_id, "page": 2, "page_size": 2,
+        }).json()
+        assert empty["runs"] == []
+        assert empty["total"] == 0 and empty["page"] == empty["pages"] == 1
+    other = client.get("/api/runs", params={"target_id": targets[1]}).json()["runs"]
+    assert [run["id"] for run in other] == list(reversed(expected[targets[1]]))
+
+
 def test_targets_filter_before_slice_and_facets_remain_full(api):
     client, store, _, _ = _seed(api)
     for index in range(5):

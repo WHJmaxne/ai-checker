@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aichecker"
 version = "0.1.0"
-description = "AI upstream channel auditor: auto-discovery, fingerprint, IQ, dilution, injection and billing checks for new-api / sub2api / OpenAI-compatible relays"
+description = "AI upstream channel auditor: auto-discovery, fingerprint, IQ, injection, token/cache audits and optional HTML generation checks for AI relays"
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.110",

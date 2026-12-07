@@ -11,7 +11,10 @@ CSS = (STATIC / "style.css").read_text(encoding="utf-8")
 
 
 def test_core_preset_and_budget_are_the_default():
-    assert "CORE_SUITE = ['fingerprint', 'injection', 'token_audit', 'cache', 'billing', 'iq']" in APP
+    assert "CORE_SUITE = ['fingerprint', 'injection', 'token_audit', 'cache', 'iq']" in APP
+    assert "核心检测（5 项）" in APP and "执行 5 类上游检测" in APP
+    assert "默认运行核心 6 项" not in APP
+    assert "<span class=\"core-chip\">隐藏计费</span>" not in APP
     assert "max_requests: 80" in APP
     assert "api('/api/presets')" in APP
     assert "一键核心检测" in APP
@@ -87,6 +90,24 @@ def test_running_status_cancellation_evidence_and_sensitive_data_controls():
     assert "payload" in APP  # request bodies are omitted from the evidence ledger
     assert ".sidebar.open" in CSS
     assert "prefers-reduced-motion" not in CSS or "transition" in CSS
+
+
+def test_history_filter_and_passive_pelican_artifact_contract():
+    for term in (
+        "历史记录", "runTargetId", "targetHistoryHref", "runTargetOptions",
+        "fetchAllPages('/api/targets', 'targets')", "applyRunTargetFilter",
+        "query.set('runs_page', '1')", "目标已删除或不可用",
+        "OPTIONAL_REPORT_CARD_IDS = ['pelican']", "pelicanResultCard", "pelicanStructureHtml",
+        "data-artifact-source", "data-artifact-download", "data-artifact-stop",
+        "code.textContent = item.content", "sanitizePassiveHtml", "stopArtifactPreviews",
+        "frame.setAttribute('sandbox', '')", "frame.setAttribute('referrerpolicy', 'no-referrer')",
+        "default-src 'none'", "style-src 'unsafe-inline'", "img-src data:", "font-src data:",
+        "base-uri 'none'", "form-action 'none'", "frame-src 'none'", "object-src 'none'",
+        "生成与结构检查", "不评定画面质量", "不执行 JavaScript",
+    ):
+        assert term in APP
+    assert "code.innerHTML" not in APP
+    assert ".artifact-frame" in CSS
 
 
 def test_dashboard_and_responsive_accessibility_shell():

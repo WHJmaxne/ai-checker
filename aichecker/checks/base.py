@@ -529,25 +529,30 @@ REGISTRY: dict[str, type[Check]] = {}
 # writes "panel_sync" into its managed schedule to claim ownership; the engine
 # drops such entries so the run is not reported as failed/unknown.
 SUITE_ANNOTATIONS = frozenset({"panel_sync"})
+# Retired check IDs remain in old saved suites and reports, but are silently
+# removed at execution/projection boundaries. An explicit suite that becomes
+# empty stays empty; callers must not fall back to the current defaults.
+RETIRED_CHECK_IDS = frozenset({"billing"})
 # The focused default suite lives in engine.presets; this mirrors it for the
 # registry-level default so CLI/engine callers agree on one list.
 CHANSHUI_SUITE = (
-    "fingerprint", "injection", "token_audit", "cache", "billing", "iq",
+    "fingerprint", "injection", "token_audit", "cache", "iq",
 )
 CORE_DEFAULT_SUITE = CHANSHUI_SUITE
 
 
 def register(cls: type[Check]) -> type[Check]:
-    REGISTRY[cls.check_id] = cls
+    if cls.check_id not in RETIRED_CHECK_IDS:
+        REGISTRY[cls.check_id] = cls
     return cls
 
 
 def get_check(check_id: str) -> type[Check] | None:
-    return REGISTRY.get(check_id)
+    return None if check_id in RETIRED_CHECK_IDS else REGISTRY.get(check_id)
 
 
 def all_checks() -> list[type[Check]]:
-    return list(REGISTRY.values())
+    return [cls for check_id, cls in REGISTRY.items() if check_id not in RETIRED_CHECK_IDS]
 
 
 def default_suite() -> list[str]:

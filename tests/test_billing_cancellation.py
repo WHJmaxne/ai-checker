@@ -1,54 +1,76 @@
-"""Absent billing sources must not return as cards in historical reports."""
+"""Retired billing checks disappear without deleting historical audit records."""
 from __future__ import annotations
 
 from copy import deepcopy
-import importlib
 import json
 import time
 
-from fastapi.testclient import TestClient
 import pytest
 
-from aichecker.checks.base import Budget, Check, CheckContext, REGISTRY
-from aichecker.checks.billing import BillingCheck
+from aichecker.checks import (
+    Check, REGISTRY, RETIRED_CHECK_IDS, all_checks, default_suite, get_check,
+)
 from aichecker.config import Config, DEFAULTS
-from aichecker.engine.reporting import public_run
+from aichecker.engine.chanshui import chanshui_report
+from aichecker.engine.presets import COST_PATROL_SUITE, DEFAULT_SUITE, FULL_SUITE, get_presets
+from aichecker.engine.reporting import public_result, public_run
 from aichecker.engine.runner import Engine
-from aichecker.models import CheckStatus, TargetSpec
+from aichecker.models import CheckStatus
 from aichecker.store import Store
 
 
-MANUAL_REASON = ("未关联面板实例（手动目标），跳过账单对账；如在同一台机器部署面板，"
-                 "请通过自动发现创建目标以启用此项。")
-
-
-def history(billing, *, status="partial", error=None, cancelled=None):
+def history(billing, *, status="done", error=None, cancelled=None):
     return {
         "id": 154, "target_id": 1, "status": status, "error": error,
-        "suite": ["fingerprint", "billing"],
+        "suite": ["panel_sync", "fingerprint", "billing"],
         "summary": {
-            "status": status, "overall_status": "warn",
-            "conclusion": "部分检查因目标模型不适用而跳过。",
+            "status": status, "overall_status": "fail",
+            "conclusion": "旧账单对账未通过。",
             "checks": [{"check_id": "fingerprint", "status": "pass",
                         "summary": "行为探针已完成。", "metrics": {}}, billing],
             "cancelled_checks": cancelled or [],
+            "requests_used": 7, "tokens_used": 120,
         },
     }
 
 
-@pytest.mark.parametrize("billing", [
-    {"check_id": "billing", "status": "skipped", "summary": MANUAL_REASON, "metrics": {}},
-    {"check_id": "billing", "status": "inconclusive", "metrics": {"panel_logs": {"total": 0}}},
-    {"check_id": "billing", "status": "pass", "metrics": {"panel_logs": {"total": 0}}},
-    {"check_id": "billing", "status": "skipped", "error": "not_applicable",
-     "summary": "已取消账单对账。", "metrics": {"cancelled": True}},
-])
-def test_old_no_source_billing_is_cancelled_without_rewriting_history(billing):
-    raw = history(billing)
+def test_catalogs_and_defaults_retire_billing_and_keep_pelican_opt_in():
+    assert RETIRED_CHECK_IDS == frozenset({"billing"})
+    assert get_check("billing") is None
+    assert "billing" not in REGISTRY
+    assert {check.check_id for check in all_checks()} == set(FULL_SUITE)
+    assert len(FULL_SUITE) == 20
+    assert default_suite() == list(DEFAULT_SUITE) == [
+        "fingerprint", "injection", "token_audit", "cache", "iq",
+    ]
+    assert COST_PATROL_SUITE == ("injection", "token_audit", "cache")
+    assert get_check("pelican") is not None
+    assert "pelican" not in default_suite()
+    assert all("billing" not in item["suite"] for item in get_presets())
+    assert "billing" not in DEFAULTS["checks"]
+    assert "billing" not in DEFAULTS
+    assert DEFAULTS["checks"]["pelican"]["max_tokens"] == 16384
+
+
+@pytest.mark.parametrize("status", ["pass", "warn", "fail", "error", "skipped", "inconclusive"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_all_historical_billing_results_are_filtered_without_mutation(status, encoded):
+    # Real positive logs/findings must be retired too, not just zero-log skips.
+    billing = {"check_id": "billing", "status": status, "summary": "实际扣费异常。",
+               "metrics": {"panel_logs": {"total": 9},
+                           "reconciliation": {"charged_quota_matched": 100},
+                           "log_self_consistency": [{"ratio": 3}]},
+               "findings": [{"check_id": "billing", "title": "实际扣费高于应计费用"}]}
+    raw = history(billing, status="partial" if status == "skipped" else "done",
+                  cancelled=[{"check_id": "billing", "title": "旧账单", "reason": "无日志"}])
+    if encoded:
+        raw["suite"] = json.dumps(raw["suite"])
+        raw["summary"] = json.dumps(raw["summary"])
     before = deepcopy(raw)
     report = public_run(raw)
     summary = report["summary"]
     assert raw == before
+    assert report["suite"] == ["fingerprint"]
     assert report["status"] == "done"
     assert summary["overall_status"] == "pass"
     assert summary["coverage"] == {
@@ -56,97 +78,115 @@ def test_old_no_source_billing_is_cancelled_without_rewriting_history(billing):
     }
     assert [row["check_id"] for row in summary["checks"]] == ["fingerprint"]
     assert [row["check_id"] for row in summary["cards"]] == ["fingerprint"]
-    assert [row["check_id"] for row in summary["cancelled_checks"]] == ["billing"]
-    assert "部分检查" not in summary["conclusion"]
-    assert "已取消" in summary["conclusion"]
-    again = public_run(report)
-    assert again["summary"]["conclusion"].count("已取消不适用的检测项") == 1
+    assert summary["cancelled_checks"] == []
+    assert "billing" not in json.dumps(report)
+    assert summary["requests_used"] == 7 and summary["tokens_used"] == 120
+    assert public_run(report) == report
+    compatible = chanshui_report(raw)
+    assert compatible["suite"] == ["fingerprint"]
+    assert compatible["overall_status"] == "pass"
+    assert compatible["coverage"] == summary["coverage"]
+    assert "billing" not in json.dumps(compatible)
 
 
-@pytest.mark.parametrize("billing", [
-    {"check_id": "billing", "status": "error", "error": "upstream_unavailable", "metrics": {}},
-    {"check_id": "billing", "status": "skipped", "metrics": {"_error": "disabled"}},
-    {"check_id": "billing", "status": "inconclusive", "summary": "无法读取面板日志：TimeoutError", "metrics": {}},
-    {"check_id": "billing", "status": "inconclusive", "summary": "缺少价格表", "metrics": {"panel_logs": {"total": 3}}},
-    {"check_id": "billing", "status": "fail", "metrics": {"panel_logs": {"total": 0}}},
-    {"check_id": "billing", "status": "pass", "metrics": {"panel_logs": {"total": 0}, "reconciliation": {"matched_log_count": 1, "charged_quota_matched": 5}}},
+def test_retired_only_historical_run_is_inconclusive_not_pass():
+    raw = {"id": 7, "suite": ["panel_sync", "billing"], "status": "done",
+           "summary": {"overall_status": "pass", "checks": [
+               {"check_id": "billing", "status": "pass"}]}}
+    for report in (public_run(raw)["summary"], chanshui_report(raw)):
+        assert report["overall_status"] == "inconclusive"
+        assert report["coverage"] == {
+            "known": True, "requested": 0, "completed": 0, "errors": 0, "skipped": 0, "missing": 0,
+        }
+        assert "没有剩余检测结果" in report["conclusion"]
+    assert public_run(raw)["summary"]["checks"] == []
+    assert public_run(public_run(raw)) == public_run(raw)
+
+
+@pytest.mark.parametrize("status,error", [
+    ("failed", "run interrupted"), ("canceled", "用户取消"),
+    ("failed", "请求预算已耗尽，结果不完整。"), ("failed", None),
 ])
-def test_real_billing_evidence_and_execution_errors_remain_visible(billing):
-    report = public_run(history(billing))
-    assert "billing" in [row["check_id"] for row in report["summary"]["cards"]]
-    assert not report["summary"]["cancelled_checks"]
+def test_retirement_never_hides_unrelated_incomplete_lifecycle(status, error):
+    report = public_run(history({"check_id": "billing", "status": "error"},
+                                status=status, error=error))
+    assert report["status"] == status
+    assert report["summary"]["overall_status"] == "error"
+    assert report["summary"]["error"] == error
 
 
-def test_hiding_old_billing_does_not_make_failed_or_cancelled_run_successful():
-    billing = {"check_id": "billing", "status": "skipped", "summary": MANUAL_REASON}
-    for status in ("failed", "canceled"):
-        report = public_run(history(billing, status=status, error="run interrupted"))
-        assert report["status"] == status
-        assert report["summary"]["overall_status"] == "error"
-        assert "billing" not in [row["check_id"] for row in report["summary"]["cards"]]
+@pytest.mark.parametrize("error", ["检测未完整执行：billing", "检测项被配置禁用：billing",
+                                   "unknown check: billing"])
+def test_retired_only_execution_error_does_not_poison_remaining_results(error):
+    report = public_run(history({"check_id": "billing", "status": "error"},
+                                status="failed", error=error))
+    assert report["status"] == "done"
+    assert report["error"] is None
+    assert report["summary"]["overall_status"] == "pass"
+    assert report["summary"]["error"] is None
 
 
-def test_new_manual_target_cancels_billing_without_contacting_upstream():
-    import asyncio
-    context = CheckContext(TargetSpec(model="test-model"), None, Config({}),
-                           store=None, budget=Budget(1, 1))
-    result = asyncio.run(BillingCheck().run(context))
-    assert result.status == CheckStatus.SKIPPED
-    assert result.error == "not_applicable"
-    assert result.metrics["cancelled"] is True
-    assert context.used_requests == 0
+def test_retirement_preserves_other_failures_missing_coverage_and_billing_categories():
+    raw = history({"check_id": "billing", "status": "fail"})
+    raw["suite"].append("token_audit")
+    raw["summary"]["checks"][0]["status"] = "fail"
+    raw["summary"]["checks"][0]["findings"] = [
+        {"check_id": "token_audit", "category": "billing", "title": "用量差异"},
+        {"check_id": "billing", "category": "billing", "title": "旧对账"},
+    ]
+    summary = public_run(raw)["summary"]
+    assert summary["overall_status"] == "error"
+    assert summary["coverage"]["requested"] == 2 and summary["coverage"]["missing"] == 1
+    assert summary["checks"][0]["status"] == "fail"
+    assert summary["checks"][0]["findings"] == [
+        {"check_id": "token_audit", "category": "billing", "title": "用量差异"}]
+    raw["suite"].remove("token_audit")
+    assert public_run(raw)["summary"]["overall_status"] == "fail"
+    assert public_result({"check_id": "billing", "status": "fail"}) == {}
 
 
 @pytest.mark.asyncio
-async def test_engine_drops_real_manual_billing_branch_from_new_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suite", [["billing"], ["panel_sync", "billing"],
+                                   ["fingerprint", "panel_sync", "billing"]])
+async def test_engine_strips_retired_saved_suites_without_fallback(tmp_path, monkeypatch, suite):
     data = deepcopy(DEFAULTS)
     data["storage"] = {"db_path": str(tmp_path / "engine.db"),
                        "evidence_dir": str(tmp_path / "evidence")}
     cfg = Config(data)
     store = Store(cfg)
     target_id = store.add_target(name="manual", base_url="http://127.0.0.1:1", model="test")
+    called = []
 
     class LocalCheck(Check):
         check_id = "fingerprint"
         title = "local"
 
         async def run(self, ctx):
+            called.append(self.check_id)
             return self.result(CheckStatus.PASS, None, 1, "完成。", {}, [], time.perf_counter(), ctx)
 
+    class RetiredCheck(Check):
+        check_id = "billing"
+
+        async def run(self, ctx):
+            raise AssertionError("retired checks must never execute")
+
     monkeypatch.setitem(REGISTRY, "fingerprint", LocalCheck)
+    # Even a stale extension re-inserting the retired ID cannot execute it.
+    monkeypatch.setitem(REGISTRY, "billing", RetiredCheck)
+    assert get_check("billing") is None
     engine = Engine(cfg, store)
-    run_id = await engine.run_and_wait(target_id, ["fingerprint", "billing"], poll_s=0.005)
+    run_id = await engine.run_and_wait(target_id, suite, poll_s=0.005)
     row = store.get_run(run_id)
-    assert row["status"] == "done"
-    assert [r["check_id"] for r in store.list_results(run_id)] == ["fingerprint"]
-    assert row["summary"]["coverage"]["requested"] == 1
-    assert row["summary"]["cancelled_checks"][0]["check_id"] == "billing"
-
-
-def test_history_list_detail_and_export_share_filtered_results(tmp_path, monkeypatch):
-    data = deepcopy(DEFAULTS)
-    data["storage"] = {"db_path": str(tmp_path / "api.db"),
-                       "evidence_dir": str(tmp_path / "evidence")}
-    cfg = Config(data)
-    store = Store(cfg)
-    module = importlib.import_module("aichecker.web.app")
-    monkeypatch.setattr(module, "store", store)
-    monkeypatch.setattr(module, "cfg", cfg)
-    client = TestClient(module.app)
-    target_id = store.add_target(name="manual", base_url="http://127.0.0.1:1", model="test")
-    run_id = store.create_run(target_id, ["fingerprint", "billing"], {})
-    store.add_result(run_id, "fingerprint", "指纹", "pass", None, .5, "完成。", {}, 0)
-    store.add_result(run_id, "billing", "隐藏计费", "skipped", None, 0, MANUAL_REASON, {}, 0)
-    store.update_run(run_id, status="partial", summary={"overall_status": "warn", "checks": store.list_results(run_id)})
-    before = (store.get_run(run_id), store.list_results(run_id))
-
-    listing = client.get("/api/runs?page=1&page_size=20").json()["runs"][0]
-    for path in (f"/api/runs/{run_id}", f"/api/runs/{run_id}?include_records=false", f"/api/runs/{run_id}/export"):
-        response = client.get(path)
-        assert response.status_code == 200
-        result = json.loads(response.text)
-        assert result["run"]["status"] == "done"
-        assert result["run"]["summary"] == listing["summary"]
-        assert [r["check_id"] for r in result["results"]] == ["fingerprint"]
-        assert [r["check_id"] for r in result["run"]["summary"]["cards"]] == ["fingerprint"]
-    assert (store.get_run(run_id), store.list_results(run_id)) == before
+    expected = ["fingerprint"] if "fingerprint" in suite else []
+    assert row["suite"] == called == expected
+    assert [r["check_id"] for r in store.list_results(run_id)] == expected
+    assert row["summary"]["coverage"]["requested"] == len(expected)
+    assert not row["summary"]["cancelled_checks"]
+    assert row["requests_used"] == 0
+    if expected:
+        assert row["status"] == "done"
+    else:
+        assert row["status"] == "failed"
+        assert row["summary"]["overall_status"] == "error"
+        assert "套件为空" in row["error"]

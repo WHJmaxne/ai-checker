@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", required=True)
     p_run.add_argument("--protocol", default="openai_chat",
                        choices=["openai_chat", "anthropic_messages"])
-    p_run.add_argument("--suite", default="", help="逗号分隔的检测项，缺省=核心 6 项（指纹/注入/token/缓存/计费/能力）")
+    p_run.add_argument("--suite", default="", help="逗号分隔的检测项，缺省=核心 5 项（指纹/注入/token/缓存/能力）")
     p_run.add_argument("--declared-tier", default="")
     p_run.add_argument("--max-requests", type=int, default=80)
     p_run.add_argument("--json", action="store_true")
@@ -100,11 +100,12 @@ def main(argv: list[str] | None = None) -> int:
                 run_id = await engine.run_and_wait(
                     target_id, suite, {"max_requests": args.max_requests},
                     timeout_s=7200)
-                from .engine.reporting import public_run, public_result, public_report
+                from .engine.reporting import public_run, public_report
                 results = run_store.list_results(run_id)
+                report = public_run(run_store.get_run(run_id), results)
                 payload = {
-                    "run": public_run(run_store.get_run(run_id), results),
-                    "results": [public_result(result) for result in results],
+                    "run": report,
+                    "results": report["summary"]["checks"],
                     "findings": public_report(run_store.list_findings(run_id=run_id, limit=200)),
                 }
                 return payload
@@ -126,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
                 display = result.get("display") or {}
                 value = display.get("value")
                 unit = display.get("unit") or ""
-                metric = "未测" if value is None else f"{'≈' if display.get('estimated') else ''}{value}{unit}"
+                metric = (str(display["value_text"]) if display.get("value_text")
+                          else "未测" if value is None
+                          else f"{'≈' if display.get('estimated') else ''}{value}{unit}")
                 print(f"  [{result['status']:12s}] {display.get('label') or result['title']} "
                       f"{metric} — {display.get('detail') or result['summary'][:180]}")
                 for row in display.get("rows", []):

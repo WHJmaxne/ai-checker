@@ -153,6 +153,34 @@ def test_runs_list_has_detail_entry(src):
     body = region(src, "const runsTable = (runs, catalog, context = {})", r"\nconst findingsTable")
     assert "detailHref(r.id" in body, "运行列表每行要有进入详情的链接"
     assert "查看详情" in body, "运行列表的入口文案应为「详情」"
+    assert "targetHistoryHref(r.target_id, context.query)" in body
+    assert "#${esc(r.target_id)}" in body, "删除目标后仍需按稳定 target_id 打开历史"
+
+
+@pytest.mark.skipif(NODE is None, reason="本机没有 node，跳过 JS 行为校验")
+def test_run_row_without_target_name_does_not_claim_deletion(src, tmp_path):
+    table = region(src, "const runsTable = (runs, catalog, context = {})", r"\nconst findingsTable")
+    escape = src[src.index("const esc ="):src.index("const fmtTs =")]
+    links = src[src.index("function runTargetId("):src.index("const runsTable =")]
+    script = escape + links + table + r"""
+const assert = require('node:assert/strict');
+const maskSecrets = value => value;
+const safeJson = JSON.parse;
+const conclusionText = () => 'pass';
+const statusPill = () => '';
+const suiteLabel = () => '';
+const compactRunMetrics = () => '';
+const fmtTs = () => '';
+const html = runsTable([{ id: 7, target_id: 42, status: 'completed' }], null, { query: new URLSearchParams() });
+assert.match(html, /target_id=42/);
+assert.match(html, /#42<\/a> 目标/);
+assert.doesNotMatch(html, /已删除|不可用/);
+console.log('unnamed target row remains neutral');
+"""
+    path = tmp_path / "run_row_target_label.cjs"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run([NODE, str(path)], capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_runs_detail_view_and_load_run(src):
@@ -246,6 +274,7 @@ globalThis.window = { addEventListener: () => {} };
 globalThis.document = { querySelectorAll: () => [], querySelector: () => null };
 globalThis.$$ = () => [];
 globalThis.location = { hash: '' };
+globalThis.stopArtifactPreviews = () => {};
 
 {router}
 
@@ -269,6 +298,8 @@ const routeCases = [
   ['#/runs/3', 'runsDetail', '3', null],
   ['#/runs/3?tab=probes', 'runsDetail', '3', 'tab=probes'],
   ['#/runs?limit=5', 'runs', null, 'limit=5'],
+  ['#/runs?target_id=205&runs_page=3&runs_size=50', 'runs', null, 'target_id=205&runs_page=3&runs_size=50'],
+  ['#/runs/3?target_id=9999&runs_page=2', 'runsDetail', '3', 'target_id=9999&runs_page=2'],
   ['#/targets?instance_id=1&enabled=false', 'targets', null, 'instance_id=1&enabled=false'],
   ['#/targets', 'targets', null, null],
   ['#/no-such-view', 'dashboard', null, null],
@@ -288,6 +319,7 @@ const catalog = {
 };
 const suiteCases = [
   ['["panel_sync","iq","injection","ghost_check"]', catalog, '智力检测 · 注入检测'],
+  ['["panel_sync","billing","iq"]', catalog, '智力检测'],
   ['["panel_sync","ghost_check"]', catalog, '未记录'],
   ['["panel_sync","ghost_check"]', null, 'ghost_check'],
   ['["panel_sync"]', null, '未记录'],

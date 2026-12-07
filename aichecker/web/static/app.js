@@ -362,6 +362,7 @@ function route() {
   // 刷新 / 复制链接后仍然保持。
   const { name, arg, query } = parseHash(location.hash);
   const routeToken = ++activeRouteToken;
+  stopArtifactPreviews();
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === name));
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   const view = resolveView(name, arg);
@@ -371,8 +372,8 @@ function route() {
 }
 
 /* --------------------------------------------------------------- dashboard */
-const CORE_SUITE = ['fingerprint', 'injection', 'token_audit', 'cache', 'billing', 'iq'];
-const CORE_PRESET = { id: 'core', title: '核心检测（6 项）', description: '指纹、提示/system prompt 注入、token 注入、缓存注入、隐藏计费与基础能力。默认 80 次请求上限。', suite: CORE_SUITE, options: { max_requests: 80 } };
+const CORE_SUITE = ['fingerprint', 'injection', 'token_audit', 'cache', 'iq'];
+const CORE_PRESET = { id: 'core', title: '核心检测（5 项）', description: '指纹、提示/system prompt 注入、token 注入（输入/输出膨胀与隐藏开销）、缓存注入与基础能力。默认 80 次请求上限。', suite: CORE_SUITE, options: { max_requests: 80 } };
 let presetCatalogPromise = null;
 function loadPresets() {
   if (!presetCatalogPromise) presetCatalogPromise = api('/api/presets').then((d) => (d.presets || d || []).filter((p) => p && p.id))
@@ -383,17 +384,22 @@ function corePreset(presets) {
   const matchesCore = (preset) => Array.isArray(preset?.suite) && CORE_SUITE.every((id) => preset.suite.includes(id));
   const selected = (presets || []).find((preset) => preset.id === 'core' && matchesCore(preset))
     || (presets || []).find(matchesCore);
-  return selected ? { ...selected, suite: CORE_SUITE, options: { ...(selected.options || {}), max_requests: 80 } } : CORE_PRESET;
+  if (!selected) return CORE_PRESET;
+  const staleLabel = (value) => /隐藏计费|billing|6\s*项|六项/i.test(String(value || ''));
+  return { ...selected, suite: CORE_SUITE,
+    title: !selected.title || staleLabel(selected.title) ? CORE_PRESET.title : selected.title,
+    description: !selected.description || staleLabel(selected.description) ? CORE_PRESET.description : selected.description,
+    options: { ...(selected.options || {}), max_requests: 80 } };
 }
 
 let dashboardRequestSerial = 0;
 routes.dashboard = async (_arg, query, routeToken = activeRouteToken) => {
   const main = $('#main');
-  main.innerHTML = `${pageHeader('总览', '按核心检测套件检查模型指纹、提示注入与计费特征。')}
+  main.innerHTML = `${pageHeader('总览', '按核心检测套件检查模型指纹、注入特征与基础能力。')}
     <section class="card hero-card">
-      <div class="eyebrow">默认方案 · 核心检测</div><h2>执行 6 类上游检测</h2>
-      <p class="hero-copy">覆盖行为指纹、提示与 system prompt 注入、token 注入（输入/输出膨胀与隐藏开销）、缓存注入、隐藏计费与基础能力。不适用的检查会标记跳过；上游不可用时报「未完成」而不是伪装成证据不足，计量缺失时不会用 0 分冒充通过。</p>
-      <div class="core-list"><span class="core-chip">指纹</span><span class="core-chip">提示 / system prompt 注入</span><span class="core-chip">token 注入</span><span class="core-chip">缓存注入</span><span class="core-chip">隐藏计费</span><span class="core-chip">基础能力</span><span class="tag">请求上限 80</span></div>
+      <div class="eyebrow">默认方案 · 核心检测</div><h2>执行 5 类上游检测</h2>
+      <p class="hero-copy">覆盖行为指纹、提示与 system prompt 注入、token 注入（输入/输出膨胀与隐藏开销）、缓存注入与基础能力。不适用的检查会标记跳过；上游不可用时报「未完成」而不是伪装成证据不足，计量缺失时不会用 0 分冒充通过。</p>
+      <div class="core-list"><span class="core-chip">指纹</span><span class="core-chip">提示 / system prompt 注入</span><span class="core-chip">token 注入</span><span class="core-chip">缓存注入</span><span class="core-chip">基础能力</span><span class="tag">请求上限 80</span></div>
       <div class="split"><div><label for="quick-target">选择检测目标</label><select id="quick-target"><option value="">正在加载目标…</option></select></div>
         <div class="bar" style="align-self:end"><button class="primary" id="quick-run">一键核心检测</button><button id="quick-create">新建目标</button></div></div>
       <p class="field-hint">只对你选择的目标发送检测请求。可在检测设置中查看高级选项。</p>
@@ -450,15 +456,27 @@ async function renderDashboard(routeToken = activeRouteToken, originalQuery = cu
   }
 }
 
+function runTargetId(query = currentHashQuery()) {
+  // Keep unknown/deleted IDs intact: an unresolved selection must never mean all targets.
+  return query?.get('target_id') || '';
+}
+function targetHistoryHref(targetId, query = currentHashQuery()) {
+  const next = new URLSearchParams();
+  next.set('target_id', String(targetId));
+  next.set('runs_page', '1');
+  for (const key of ['runs_size', 'token']) {
+    if (query?.has(key)) next.set(key, query.get(key));
+  }
+  return `#/runs?${next.toString()}`;
+}
 function detailHref(id, context = {}) {
   const scope = context.scope || 'runs';
   const query = new URLSearchParams();
   query.set('from', scope.startsWith('dash_') ? 'dashboard' : 'runs');
   const pageKey = scope === 'runs' ? 'runs' : scope;
-  const page = context.query?.get(`${pageKey}_page`);
-  const size = context.query?.get(`${pageKey}_size`);
-  if (page) query.set(`${pageKey}_page`, page);
-  if (size) query.set(`${pageKey}_size`, size);
+  for (const key of [`${pageKey}_page`, `${pageKey}_size`, 'target_id', 'token']) {
+    if (context.query?.has(key)) query.set(key, context.query.get(key));
+  }
   return `#/runs/${encodeURIComponent(id)}?${query.toString()}`;
 }
 
@@ -468,7 +486,7 @@ const runsTable = (runs, catalog, context = {}) => runs.length ? `<div class="ta
     const s = typeof r.summary === 'string' ? safeJson(r.summary) : (r.summary || {});
     const conclusion = conclusionText(s, r.status);
     const href = detailHref(r.id, context);
-    return `<tr><td><a href="${href}">#${esc(r.id)}</a></td><td>${esc(r.target_name || r.target_id)}
+    return `<tr><td><a href="${href}">#${esc(r.id)}</a></td><td>${r.target_id != null ? `<a class="mono" href="${esc(targetHistoryHref(r.target_id, context.query))}" title="查看该目标的历史记录">#${esc(r.target_id)}</a> ` : ''}${esc(maskSecrets(r.target_name || (r.target_id != null ? '目标' : '目标未记录')))}
       <div class="small muted">${esc(suiteLabel(r.suite, catalog, 4))}</div>
       ${compactRunMetrics(s) ? `<div class="small run-metric-summary">${esc(compactRunMetrics(s))}</div>` : ''}</td>
       <td>${statusPill(r.status)}</td><td>${statusPill(conclusion)}</td>
@@ -487,15 +505,16 @@ const findingsTable = (findings, context = {}) => findings.length ? `<div class=
 
 const safeJson = (t) => { try { return JSON.parse(t); } catch (e) { return {}; } };
 
-const REPORT_CARD_IDS = ['fingerprint', 'injection', 'token_audit', 'cache', 'billing', 'iq'];
+const REPORT_CARD_IDS = ['fingerprint', 'injection', 'token_audit', 'cache', 'iq'];
+const OPTIONAL_REPORT_CARD_IDS = ['pelican'];
 const REPORT_CARD_LABELS = {
   fingerprint: '行为指纹匹配率', injection: '注入规模',
-  token_audit: '输入 / 输出膨胀', cache: '缓存注入', billing: '隐藏计费', iq: '基础能力',
+  token_audit: '输入 / 输出膨胀', cache: '缓存注入', iq: '基础能力', pelican: '鹈鹕骑自行车',
 };
 const REPORT_CHECK_TITLES = {
   fingerprint: '行为指纹检测', injection: '提示与 system prompt 注入检测',
   token_audit: 'Token 注入检测', cache: '缓存注入检测',
-  billing: '隐藏计费检测', iq: '基础能力检测',
+  iq: '基础能力检测', pelican: '鹈鹕骑自行车',
 };
 const reportRows = (display, checkId) => {
   const rows = Array.isArray(display?.rows) ? display.rows.filter((row) => row && typeof row === 'object') : [];
@@ -508,15 +527,19 @@ function cancelledCheckIds(summary) {
 }
 function reportCardItems(summary, results = []) {
   const cards = Array.isArray(summary?.cards) ? summary.cards : [];
-  // Cancelled checks (no data source, e.g. billing without panel logs) have no
-  // result at all: they must not leave an empty "未测" card in the overview.
+  const summaryResults = Array.isArray(summary?.checks) ? summary.checks : [];
+  // Checks with no data source must not leave an empty card in the overview.
   const cancelled = cancelledCheckIds(summary);
-  return REPORT_CARD_IDS.filter((checkId) => !cancelled.has(checkId)).map((checkId) => {
-    const result = results.find((item) => item && item.check_id === checkId);
+  const checkIds = REPORT_CARD_IDS.filter((checkId) => !cancelled.has(checkId));
+  checkIds.push(...OPTIONAL_REPORT_CARD_IDS.filter((checkId) => !cancelled.has(checkId)
+    && [...cards, ...results, ...summaryResults].some((item) => item?.check_id === checkId)));
+  return checkIds.map((checkId) => {
+    const result = results.find((item) => item && item.check_id === checkId)
+      || summaryResults.find((item) => item && item.check_id === checkId);
     const summaryCard = cards.find((item) => item && item.check_id === checkId);
     const display = summaryCard?.display || summaryCard || result?.display || null;
     return { checkId, display, result };
-  }).filter(({ checkId, display }) => checkId !== 'billing' || display);
+  });
 }
 function displayNumber(value) {
   const number = Number(value);
@@ -525,8 +548,7 @@ function displayNumber(value) {
 }
 function reportValue(display, { signedPercent = false, approximateToken = false } = {}) {
   if (!display || display.value == null || display.value === '') {
-    // A card with no number explains itself (e.g. 无面板日志，无法对账) instead of
-    // printing a bare 未测 that hides why nothing could be measured.
+    // Explain unavailable measurements rather than implying a numeric zero.
     if (display?.placeholder) return display.placeholder;
     if (display && !display.unit && display.label && !['inconclusive', 'error', 'skipped'].includes(display.status)) return display.label;
     return display?.estimated ? '无法估算' : '未测';
@@ -586,6 +608,7 @@ function overviewCardValue(display, checkId) {
 }
 function overviewCard(item) {
   const { checkId, display, result } = item;
+  if (checkId === 'pelican') return pelicanOverviewCard(result, display);
   const title = REPORT_CARD_LABELS[checkId];
   const label = checkId === 'fingerprint' ? REPORT_CARD_LABELS.fingerprint : display?.label;
   const status = display?.status || result?.status || 'inconclusive';
@@ -597,6 +620,7 @@ function overviewCard(item) {
 }
 function compactRunMetrics(summary) {
   return reportCardItems(summary).filter(({ display }) => display).map(({ checkId, display }) => {
+    if (checkId === 'pelican') return '鹈鹕骑自行车 · 生成与结构检查';
     if (checkId === 'token_audit' && reportRows(display, checkId).length) {
       const rows = reportRows(display, checkId).map((row) => {
         const unit = rowUnitForDisplay(row, display);
@@ -1002,7 +1026,7 @@ routes.targets = async (_arg, query, routeToken = activeRouteToken) => {
       </div>
       <div class="bar">
         <button class="primary" id="run-all">对已启用目标运行核心检测</button>
-        <span class="small muted">只运行 fingerprint、injection、iq；停用目标不会加入批量任务</span>
+        <span class="small muted">运行核心 5 项：指纹、提示注入、token 注入、缓存注入与基础能力；停用目标不会加入批量任务</span>
       </div>
       <div class="bar">
         <button id="sel-all">全选本页</button>
@@ -1109,6 +1133,7 @@ async function renderTargets(routeToken = activeRouteToken, query = currentHashQ
         <td><button class="toggle ${t.enabled ? 'on' : 'off'}" data-act="toggle" data-id="${t.id}"
           title="点击${t.enabled ? '停用' : '启用'}该目标的自动检测">${t.enabled ? '已启用' : '未启用'}</button></td>
         <td class="row"><button data-act="run" data-id="${t.id}">检测</button>
+          <a class="button-link" href="${esc(targetHistoryHref(t.id))}">历史记录</a>
           <button data-act="edit" data-id="${t.id}">编辑</button>
           <button data-act="sched" data-id="${t.id}">定时</button>
           <button class="danger" data-act="del" data-id="${t.id}">删除</button></td></tr>`;
@@ -1246,13 +1271,13 @@ async function targetAction(act, id, targets) {
   }
   if (act === 'sched') {
     modal(`定时检测：${t.name}`, `<label for="sch-int">运行间隔（分钟）</label><input id="sch-int" type="number" min="1" max="525600" value="60" required />
-      <p class="field-hint">默认运行核心 6 项检测：指纹、注入、token、缓存、计费与能力；可展开自定义。</p>
+      <p class="field-hint">默认运行核心 5 项检测：指纹、提示注入、token 注入、缓存注入与基础能力；可展开自定义。</p>
       <div id="sch-suite" class="small loading-state">正在加载检测项…</div>
       <div class="bar"><button class="primary" id="sch-go">创建定时任务</button></div><pre id="sch-out" aria-live="polite"></pre>`);
     try {
-      const { checks } = await api('/api/checks');
+      const { checks } = await fetchAllPages('/api/checks', 'checks');
       const core = checks.filter((c) => CORE_SUITE.includes(c.check_id));
-      const advanced = checks.filter((c) => !CORE_SUITE.includes(c.check_id));
+      const advanced = checks.filter((c) => !CORE_SUITE.includes(c.check_id) && !SUITE_SENTINELS.has(c.check_id));
       $('#sch-suite').innerHTML = `<div class="grid cols3">${core.map((c) => `<label class="check-option"><input type="checkbox" value="${esc(c.check_id)}" checked /> ${esc(c.title)}</label>`).join('')}</div>
         <details><summary>进阶自定义检测</summary><div class="grid cols3" style="margin-top:8px">${advanced.map((c) => `<label class="check-option"><input type="checkbox" value="${esc(c.check_id)}" /> ${esc(c.title)}</label>`).join('')}</div></details>`;
       associateLabels($('#sch-suite'));
@@ -1269,15 +1294,15 @@ async function targetAction(act, id, targets) {
     return;
   }
   if (act === 'run') {
-    const [{ checks }, presets] = await Promise.all([api('/api/checks'), loadPresets()]);
+    const [{ checks }, presets] = await Promise.all([fetchAllPages('/api/checks', 'checks'), loadPresets()]);
     const preset = corePreset(presets);
     const coreIds = new Set(preset.suite || CORE_SUITE);
     const coreChecks = checks.filter((c) => coreIds.has(c.check_id));
-    const advancedChecks = checks.filter((c) => !coreIds.has(c.check_id));
+    const advancedChecks = checks.filter((c) => !coreIds.has(c.check_id) && !SUITE_SENTINELS.has(c.check_id));
     modal(`检测目标：${t.name}`, `<div class="card hero-card">
       <div class="eyebrow">默认方案</div><h3>${esc(preset.title || '核心检测')}</h3>
       <p class="small">${esc(preset.description || CORE_PRESET.description)}</p>
-      <div class="small muted">${esc(coreChecks.map((c) => c.title).join(' · ') || 'fingerprint · injection · token_audit · iq')}</div></div>
+      <div class="small muted">${esc(coreChecks.map((c) => c.title).join(' · ') || 'fingerprint · injection · token_audit · cache · iq')}</div></div>
       <div class="grid cols3" style="margin-top:12px">${coreChecks.map((c) => `<label class="check-option"><input type="checkbox" value="${esc(c.check_id)}" checked />
         <span><b>${esc(c.title)}</b><span class="field-hint">${esc(c.description)}</span></span></label>`).join('')}</div>
       <details><summary>进阶自定义检测（可额外选择检测项）</summary><div class="grid cols3" style="margin-top:10px">${advancedChecks.map((c) => `<label class="check-option"><input type="checkbox" value="${esc(c.check_id)}" />
@@ -1309,7 +1334,7 @@ async function targetAction(act, id, targets) {
 // 套件展示：suite 里可能混入面板同步工具写在首位的哨兵项 panel_sync（不是检测项，
 // 引擎会跳过）。展示层按 /api/checks 的已注册检测项 id 过滤；接口不可用时退化为
 // 只屏蔽哨兵字面量。findings / results 自带 check_id，不依赖 suite。
-const SUITE_SENTINELS = new Set(['panel_sync']);
+const SUITE_SENTINELS = new Set(['panel_sync', 'billing']); // Internal marker and retired standalone check.
 let checkCatalogPromise = null;
 
 function loadCheckCatalog() {
@@ -1361,15 +1386,35 @@ function detailBackHref(query = currentHashQuery()) {
     ? (query?.has('dash_findings_page') || query?.has('dash_findings_size') ? 'dash_findings' : 'dash_runs')
     : 'runs';
   const next = new URLSearchParams();
-  const page = query?.get(`${scope}_page`); const size = query?.get(`${scope}_size`);
-  if (page) next.set(`${scope}_page`, page);
-  if (size) next.set(`${scope}_size`, size);
+  for (const key of [`${scope}_page`, `${scope}_size`, 'target_id', 'token']) {
+    if (query?.has(key)) next.set(key, query.get(key));
+  }
   return `#/${from}${next.toString() ? `?${next.toString()}` : ''}`;
+}
+
+function runTargetOptions(targets, selected = '') {
+  const options = new Map((targets || []).filter((target) => target.id != null).map((target) => [String(target.id),
+    `#${target.id} ${maskSecrets(target.name || '未命名目标')}${target.model ? ` / ${maskSecrets(target.model)}` : ''}`]));
+  if (selected && !options.has(selected)) options.set(selected, `#${selected}（目标已删除或不可用）`);
+  return '<option value="">全部目标</option>' + [...options].map(([id, label]) =>
+    `<option value="${esc(id)}"${id === selected ? ' selected' : ''}>${esc(label)}</option>`).join('');
+}
+function applyRunTargetFilter(targetId) {
+  const query = currentHashQuery();
+  if (targetId) query.set('target_id', String(targetId)); else query.delete('target_id');
+  query.set('runs_page', '1');
+  history.replaceState(null, '', `#/runs?${query.toString()}`);
+  return renderRunsList(activeRouteToken, query);
 }
 
 routes.runs = async (_arg, query, routeToken = activeRouteToken) => {
   const main = $('#main');
-  main.innerHTML = `${pageHeader('运行记录', '查看检测进度、四项数值报告和明确状态。历史记录缺少数值时会显示简明状态，不会把缺失值当作 0。')}<div class="card" id="runs"><div class="loading-state">正在加载运行记录…</div></div>`;
+  main.innerHTML = `${pageHeader('运行记录', '按稳定目标 ID 查看历史、检测进度与结果。缺失数值不会当作 0；生成检查仅展示生成与结构状态。', '<button id="runs-refresh">刷新记录</button>')}
+    <div class="card run-filter"><label for="runs-target">检测目标</label><select id="runs-target">${runTargetOptions([], runTargetId(query))}</select>
+      <p class="field-hint" id="runs-target-note">按目标 ID 筛选；重名目标和已删除目标的记录分别保留。</p></div>
+    <div class="card" id="runs"><div class="loading-state">正在加载运行记录…</div></div>`;
+  $('#runs-target').onchange = (event) => applyRunTargetFilter(event.target.value);
+  $('#runs-refresh').onclick = () => renderRunsList(routeToken);
   await renderRunsList(routeToken, query);
 };
 
@@ -1378,11 +1423,21 @@ async function renderRunsList(routeToken = activeRouteToken, query = currentHash
   if (!box) return;
   const serial = ++runListRequestSerial;
   const state = pageState('runs', query);
+  const targetId = runTargetId(query);
+  box.innerHTML = '<div class="loading-state">正在加载运行记录…</div>';
   try {
-    const [data, catalog] = await Promise.all([
-      api(pagedUrl('/api/runs', 'runs', state)), loadCheckCatalog(),
+    const [data, catalog, targets] = await Promise.all([
+      api(pagedUrl('/api/runs', 'runs', state, { target_id: targetId })).catch((error) => ({ _error: error })),
+      loadCheckCatalog(), fetchAllPages('/api/targets', 'targets').catch((error) => ({ _error: error })),
     ]);
     if (serial !== runListRequestSerial || routeToken !== activeRouteToken) return;
+    const select = $('#runs-target');
+    if (select) select.innerHTML = runTargetOptions(targets.targets || [], targetId);
+    const note = $('#runs-target-note');
+    if (note) note.textContent = targets._error
+      ? '目标目录暂时无法读取；仍按所选目标 ID 查询历史，不会切回全部目标。'
+      : '按目标 ID 筛选；重名目标和已删除目标的记录分别保留。';
+    if (data._error) throw data._error;
     const meta = normalizePagedResponse(data, 'runs', state.page, state.size);
     if (meta.server && (meta.page !== state.page || meta.page_size !== state.size)) updatePageUrl('runs', meta.page, meta.page_size);
     box.innerHTML = runsTable(meta.items, catalog, { scope: 'runs', query: currentHashQuery() }) + renderPagination(meta, 'runs', '条运行');
@@ -1440,6 +1495,7 @@ async function downloadRunExport(id) {
 }
 
 async function loadRun(id, routeToken = activeRouteToken) {
+  if (routeToken !== activeRouteToken || currentRunId !== id) return;
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   const serial = ++runLoadSerial;
   const body = $('#run-body');
@@ -1483,7 +1539,7 @@ async function loadRun(id, routeToken = activeRouteToken) {
   const probesMeta = probesResponse && !probesResponse._error
     ? normalizePagedResponse(probesResponse, 'probes', probeState.page, probeState.size)
     : fallbackMeta(fallbackProbes, data.probes_total, probeState);
-  const visibleResults = results.filter((result) => !cancelledCheckIds(typeof data.run?.summary === 'string' ? safeJson(data.run.summary) : (data.run?.summary || {})).has(String(result.check_id || '')));
+  const visibleResults = results.filter((result) => !SUITE_SENTINELS.has(result.check_id) && !cancelledCheckIds(typeof data.run?.summary === 'string' ? safeJson(data.run.summary) : (data.run?.summary || {})).has(String(result.check_id || '')));
   const visibleResultMeta = paginateItems(visibleResults, pageState('run_results').page, pageState('run_results').size);
   const catalog = await loadCheckCatalog();
   if (serial !== runLoadSerial || routeToken !== activeRouteToken || currentRunId !== id) return;
@@ -1517,6 +1573,7 @@ async function loadRun(id, routeToken = activeRouteToken) {
     <details id="run-probes-details" class="card"><summary>按需展开请求明细（不含请求内容与凭据）</summary>
       <div id="run-probes-list">${probesResponse?._error ? `<p class="field-error">本页请求记录加载失败：${esc(maskSecrets(probesResponse._error.message))}</p><button data-record-retry>重试加载请求记录</button>` : probesTable(probesMeta.items)}${renderPagination(probesMeta, 'run_probes', '条请求')}</div></details>`;
 
+  bindArtifactControls(body, id, routeToken);
   body.querySelectorAll('[data-record-retry]').forEach((button) => { button.onclick = () => loadRun(id, routeToken); });
 
   const restoredDetails = Array.from(body.querySelectorAll('details'));
@@ -1542,6 +1599,7 @@ async function loadRun(id, routeToken = activeRouteToken) {
       runRefreshBusy = true;
       try {
         const p = await api(`/api/runs/${id}/progress`);
+        if (routeToken !== activeRouteToken || currentRunId !== id) return;
         const pp = Math.max(0, Math.min(1, Number(p.progress) || 0)) * 100;
         if ($('#prog')) $('#prog').style.width = pp.toFixed(1) + '%';
         if ($('#prog-txt')) $('#prog-txt').textContent = `${pp.toFixed(0)}%${p.current ? ' · ' + maskSecrets(p.current) : ''}`;
@@ -1549,13 +1607,14 @@ async function loadRun(id, routeToken = activeRouteToken) {
         if (progressBar) progressBar.setAttribute('aria-valuenow', pp.toFixed(0));
         // Refresh item summaries and evidence as the run progresses, while loadRun replaces this timer.
         await loadRun(id, routeToken);
-      } catch (e) { if ($('#prog-txt')) $('#prog-txt').textContent = '进度暂时无法读取，正在重试…'; }
+      } catch (e) { if (routeToken === activeRouteToken && currentRunId === id && $('#prog-txt')) $('#prog-txt').textContent = '进度暂时无法读取，正在重试…'; }
       finally { runRefreshBusy = false; }
     }, 2500);
   }
 }
 
 function checkCard(r) {
+  if (r.check_id === 'pelican') return pelicanResultCard(r);
   const display = r.display && typeof r.display === 'object' ? r.display : null;
   const conclusion = conclusionText({}, display?.status || r.status);
   const title = display?.title || r.title || REPORT_CHECK_TITLES[r.check_id] || '检测结果';
@@ -1574,6 +1633,201 @@ function checkCard(r) {
   </article>`;
 }
 
+
+/* ------------------------------------------------------ pelican artifacts */
+function pelicanMetrics(result) {
+  return result?.metrics && typeof result.metrics === 'object' ? result.metrics : {};
+}
+function pelicanGeneration(metrics) {
+  return metrics.generated === true ? '已生成' : metrics.generated === false ? '未生成' : '生成状态未记录';
+}
+function pelicanStructureHtml(metrics) {
+  const structure = metrics.structure || {};
+  const fields = [['html', 'HTML 文档'], ['svg', '内联 SVG'], ['no_code_fences', '无代码围栏'],
+    ['no_external_resources', '无外部资源'], ['complete', '结构完整']];
+  return `<div class="report-rows">${fields.map(([key, label]) => `<div class="report-row"><span>${label}</span><b>${structure[key] === true ? '是' : structure[key] === false ? '否' : '未记录'}</b></div>`).join('')}</div>`;
+}
+function pelicanStatusHtml(result, display = result?.display) {
+  const metrics = pelicanMetrics(result);
+  const status = result?.status || display?.status;
+  const detail = result?.summary || display?.detail;
+  const stream = typeof metrics.stream_complete === 'boolean' ? `输出完整：${metrics.stream_complete ? '是' : '否'}` : '';
+  const finish = metrics.finish_reason ? `结束原因：${metrics.finish_reason}` : '';
+  return `${status ? statusPill(conclusionText({}, status)) : ''}
+    ${detail ? `<p class="small">${esc(maskSecrets(detail))}</p>` : ''}
+    ${stream || finish ? `<p class="field-hint">${esc(maskSecrets([stream, finish].filter(Boolean).join(' · ')))}</p>` : ''}`;
+}
+function pelicanOverviewCard(result, display) {
+  const metrics = pelicanMetrics(result);
+  return `<article class="card report-overview-card"><div class="kpi-label">鹈鹕骑自行车</div><div class="small report-label">生成与结构检查</div>
+    <div class="report-result-value">${pelicanGeneration(metrics)}</div>${pelicanStatusHtml(result, display)}${pelicanStructureHtml(metrics)}
+    <p class="kpi-note">不评定画面质量；需人工查看生成结果。</p></article>`;
+}
+function pelicanResultCard(result) {
+  const metrics = pelicanMetrics(result);
+  const artifact = metrics.artifact || {};
+  const available = artifact.available === true && /^[1-9]\d*$/.test(String(artifact.id));
+  const bytes = Number.isFinite(Number(artifact.bytes)) && Number(artifact.bytes) >= 0 ? `${Number(artifact.bytes)} B` : '大小未记录';
+  const hash = /^[a-f\d]{64}$/i.test(String(artifact.sha256 || '')) ? ` · SHA-256 ${artifact.sha256}` : '';
+  return `<article class="card result-card pelican-card"><div class="row"><span class="pill info">${pelicanGeneration(metrics)}</span><b>鹈鹕骑自行车</b><span class="muted small mono">pelican</span></div>
+    <div class="small report-label">生成与结构检查</div>${pelicanStatusHtml(result)}${pelicanStructureHtml(metrics)}
+    <p class="small">仅检查生成与静态结构，不评定画面质量。需人工视觉检查；结构通过不代表画面正确。</p>
+    ${result.error ? `<p class="field-error">${esc(maskSecrets(result.error))}</p>` : ''}
+    <p class="field-hint">安全预览仅展示清理后的被动 HTML / SVG 与 CSS 动画，不执行 JavaScript，不加载外部资源。${metrics.requires_scripts ? '该产物包含 JavaScript，预览可能不完整。' : ''}原始源码与下载内容保持不变。</p>
+    ${available ? `<section class="artifact-view" data-artifact-id="${esc(artifact.id)}" aria-label="生成的 HTML 产物">
+      <div class="small mono muted artifact-meta">HTML · ${esc(bytes + hash)}</div>
+      <div class="bar"><button type="button" data-artifact-source data-no-lock="true">查看源码</button><button type="button" data-artifact-show data-no-lock="true">安全预览</button>
+        <button type="button" data-artifact-stop data-no-lock="true" hidden>停止预览</button><button type="button" data-artifact-download data-no-lock="true">下载原始 HTML</button></div>
+      <p class="field-hint" data-artifact-status aria-live="polite"></p><pre class="artifact-source" data-artifact-code hidden aria-label="原始 HTML 源码"></pre><div data-artifact-preview></div></section>`
+    : '<p class="field-hint">原始 HTML 产物不可用，无法查看源码、预览或下载。</p>'}</article>`;
+}
+
+/* PASSIVE_HTML_BEGIN */
+const PASSIVE_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'none'; connect-src 'none'; media-src 'none'; navigate-to 'none'";
+function passiveCss(value) {
+  const css = String(value || '');
+  // Fail closed for CSS escapes and resource-loading syntax, including comments
+  // between tokens. Keep local SVG paint references such as url(#gradient).
+  if (/[\\<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(css)) return '';
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  if (/@(?:import|namespace|document|-moz-document)\b|(?:image-set|image|expression)\s*\(|(?:behavior|-moz-binding)\s*:/i.test(clean)) return '';
+  const withoutLocalUrls = clean.replace(/url\(\s*(['"]?)#[a-z_][\w:.-]*\1\s*\)/gi, '');
+  return /url\s*\(/i.test(withoutLocalUrls) ? '' : clean;
+}
+function passiveImage(value) {
+  const src = String(value || '').trim();
+  return /^data:image\/(?:png|gif|jpeg|webp|avif);base64,[a-z\d+/=\s]+$/i.test(src) ? src : '';
+}
+function sanitizePassiveHtml(source) {
+  // Template contents in a detached document are inert: no script, custom
+  // elements or resource loads. Never parse model output into the parent UI.
+  const inert = document.implementation.createHTMLDocument('');
+  const template = inert.createElement('template');
+  template.innerHTML = String(source);
+  const clean = document.implementation.createHTMLDocument('安全预览');
+  const csp = clean.createElement('meta');
+  csp.setAttribute('http-equiv', 'Content-Security-Policy');
+  csp.setAttribute('content', PASSIVE_HTML_CSP);
+  clean.head.prepend(csp);
+  const htmlTags = new Set('div span p section article main header footer aside h1 h2 h3 h4 h5 h6 br hr strong em b i u s small sub sup pre code blockquote ul ol li dl dt dd figure figcaption table thead tbody tfoot tr th td colgroup col img style a'.split(' '));
+  const svgTags = new Set('svg g defs symbol use path rect circle ellipse line polyline polygon text tspan textPath linearGradient radialGradient stop pattern clipPath mask filter feGaussianBlur feOffset feBlend feColorMatrix feComposite feFlood feMerge feMergeNode animate animateTransform animateMotion mpath set title desc image style'.toLowerCase().split(' '));
+  const forbidden = new Set('script noscript iframe frame frameset object embed base meta link form input button select textarea template foreignobject math audio video source track'.split(' '));
+  const commonAttrs = new Set('id class title role aria-label aria-hidden dir lang'.split(' '));
+  const svgAttrs = new Set('viewbox preserveaspectratio x y x1 y1 x2 y2 cx cy r rx ry d points width height fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset opacity transform transform-origin offset stop-color stop-opacity gradientunits gradienttransform spreadmethod patternunits patterncontentunits patterntransform clippathunits maskunits maskcontentunits clip-path mask filter filterunits primitiveunits in in2 result stddeviation dx dy mode type values operator k1 k2 k3 k4 color-interpolation-filters font-family font-size font-weight text-anchor dominant-baseline attributeName from to by begin dur end repeatCount repeatDur keyTimes keySplines calcMode additive accumulate path rotate orient'.toLowerCase().split(' '));
+  const animatedAttrs = new Set('x y x1 x2 y1 y2 cx cy r rx ry width height opacity fill fill-opacity stroke stroke-width stroke-opacity stroke-dashoffset d points transform'.split(' '));
+  const append = (node, parent) => {
+    if (node.nodeType === 3) { parent.appendChild(clean.createTextNode(node.textContent)); return; }
+    if (node.nodeType !== 1) return;
+    const tag = node.localName.toLowerCase();
+    if (forbidden.has(tag)) return;
+    const svg = node.namespaceURI === 'http://www.w3.org/2000/svg';
+    if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml' && !svg) return;
+    if (!(svg ? svgTags : htmlTags).has(tag)) {
+      Array.from(node.childNodes).forEach((child) => append(child, parent)); return;
+    }
+    if (['animate', 'animatetransform', 'set'].includes(tag) && !animatedAttrs.has(String(node.getAttribute('attributeName')).toLowerCase())) return;
+    const element = svg ? clean.createElementNS(node.namespaceURI, node.localName) : clean.createElement(tag);
+    Array.from(node.attributes).forEach((attr) => {
+      const name = attr.name.toLowerCase(), value = attr.value;
+      if (name === 'style') { const css = passiveCss(value); if (css) element.setAttribute('style', css); return; }
+      if (name === 'src' && tag === 'img') { const src = passiveImage(value); if (src) element.setAttribute('src', src); return; }
+      if (svg && ['href', 'xlink:href'].includes(name)) {
+        const ref = ['use', 'textpath', 'mpath'].includes(tag) && /^#[a-z_][\w:.-]*$/i.test(value) ? value : tag === 'image' ? passiveImage(value) : '';
+        if (ref) element.setAttribute('href', ref);
+        return;
+      }
+      if (commonAttrs.has(name) || (!svg && ['alt', 'width', 'height', 'colspan', 'rowspan'].includes(name))) element.setAttribute(name, value);
+      else if (svg && svgAttrs.has(name) && passiveCss(value) === value) element.setAttribute(attr.name, value);
+    });
+    if (tag === 'style') element.textContent = passiveCss(node.textContent);
+    else Array.from(node.childNodes).forEach((child) => append(child, element));
+    parent.appendChild(element);
+  };
+  Array.from(template.content.childNodes).forEach((node) => append(node, clean.body));
+  return '<!doctype html>' + clean.documentElement.outerHTML;
+}
+/* PASSIVE_HTML_END */
+
+function stopArtifactPreviews(root = document) {
+  root.querySelectorAll('[data-artifact-preview]').forEach((host) => host.replaceChildren());
+}
+function artifactPath(runId, artifactId) {
+  if (!/^[1-9]\d*$/.test(String(runId)) || !/^[1-9]\d*$/.test(String(artifactId))) throw new Error('无效的产物或运行 ID');
+  return `/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`;
+}
+function validateArtifact(data, runId, artifactId) {
+  const artifact = data?.artifact;
+  if (!artifact || String(artifact.id) !== String(artifactId) || String(artifact.run_id) !== String(runId)
+      || artifact.check_id !== 'pelican' || typeof artifact.content !== 'string'
+      || !/^text\/html(?:;|$)/i.test(artifact.media_type || artifact.content_type || '')) throw new Error('产物与当前运行不匹配或不是 HTML');
+  return artifact;
+}
+function bindArtifactControls(root, runId, routeToken) {
+  root.querySelectorAll('[data-artifact-id]').forEach((box) => {
+    const artifactId = box.dataset.artifactId;
+    const code = box.querySelector('[data-artifact-code]'), host = box.querySelector('[data-artifact-preview]');
+    const status = box.querySelector('[data-artifact-status]'), stop = box.querySelector('[data-artifact-stop]');
+    const alive = () => routeToken === activeRouteToken && String(currentRunId) === String(runId) && box.isConnected;
+    let artifactPromise = null, artifact = null, previewSerial = 0;
+    const load = () => {
+      if (!artifactPromise) artifactPromise = api(artifactPath(runId, artifactId)).then((data) => {
+        artifact = validateArtifact(data, runId, artifactId); return artifact;
+      }).catch((error) => { artifactPromise = null; throw error; });
+      return artifactPromise;
+    };
+    const action = (selector, fn) => {
+      const button = box.querySelector(selector);
+      button.onclick = async () => {
+        if (!alive() || button.disabled) return;
+        button.disabled = true;
+        try { await fn(button); }
+        catch (error) { if (alive()) status.textContent = '产物操作失败：' + maskSecrets(error.message); }
+        finally { if (alive()) button.disabled = false; }
+      };
+    };
+    action('[data-artifact-source]', async (button) => {
+      if (!code.hidden) { code.hidden = true; button.textContent = '查看源码'; return; }
+      status.textContent = '正在读取原始 HTML…';
+      const item = await load();
+      if (!alive()) return;
+      // Exact source, deliberately not maskSecrets/redactSecrets or innerHTML.
+      code.textContent = item.content;
+      code.hidden = false; button.textContent = '收起源码'; status.textContent = '显示原始源码；其中的 JavaScript 不会执行。';
+    });
+    action('[data-artifact-show]', async () => {
+      const serial = ++previewSerial;
+      stop.hidden = false; status.textContent = '正在准备安全预览…';
+      const item = await load();
+      if (!alive() || serial !== previewSerial) return;
+      const frame = document.createElement('iframe');
+      frame.className = 'artifact-frame'; frame.title = '鹈鹕骑自行车 · 被动 HTML 安全预览';
+      frame.setAttribute('sandbox', '');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      frame.srcdoc = sanitizePassiveHtml(item.content);
+      host.replaceChildren(frame);
+      status.textContent = '预览已清理脚本、表单、导航与外部资源，仅展示被动 HTML / SVG 和 CSS 动画。';
+    });
+    stop.onclick = () => {
+      previewSerial++; host.replaceChildren(); stop.hidden = true; status.textContent = '预览已停止。';
+    };
+    action('[data-artifact-download]', async () => {
+      status.textContent = '正在下载原始 HTML…';
+      const response = await fetch(artifactPath(runId, artifactId) + '/download', {
+        method: 'GET', credentials: 'same-origin', headers: requestHeaders(),
+      });
+      if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);
+      const blob = await response.blob();
+      if (!alive()) return;
+      const url = URL.createObjectURL(blob), link = document.createElement('a');
+      const fallback = `aichecker-run-${runId}-pelican-${artifactId}.html`;
+      const filename = String(artifact?.filename || fallback).split(/[\\/]/).pop().replace(/[<>:"|?*\u0000-\u001f]/g, '_');
+      link.href = url; link.download = /\.html?$/i.test(filename) ? filename : fallback;
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      status.textContent = '已下载未修改的原始 HTML。打开原文件可能执行脚本或加载外部资源，请仅在可信环境中查看。';
+    });
+  });
+}
 
 // 探测台账：只渲染必要字段（endpoint / HTTP / 延迟 / token 计数）。
 // 绝不渲染 payload（可能含凭据）或任何 api_key 字段。
@@ -1684,7 +1938,7 @@ async function renderSettingsChecks(data, routeToken = activeRouteToken, state =
   const meta = normalizePagedResponse(data, 'checks', state.page, state.size);
   if (meta.server && (meta.page !== state.page || meta.page_size !== state.size)) updatePageUrl('checks', meta.page, meta.page_size);
   const render = () => {
-    const checks = meta.items;
+    const checks = meta.items.filter((check) => !SUITE_SENTINELS.has(check.check_id));
     box.innerHTML = checks.length ? `<div class="table-wrap"><table><thead><tr><th>检测项</th><th>说明</th><th>启用</th></tr></thead><tbody>
       ${checks.map((c) => `<tr><td>${esc(c.title)}<div class="small muted mono">${esc(c.check_id)}</div></td>
         <td class="small">${esc(c.description)}</td>

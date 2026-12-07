@@ -146,6 +146,8 @@ class ProbeResponse(BaseModel):
     # at most 64 frames (first 16 + last 48), each <= 4096 UTF-8 JSON bytes.
     stream_frames: list[dict[str, Any]] = Field(default_factory=list)
     stream_evidence_truncated: bool = False
+    # Actual SSE payload loss, unlike harmless bounded frame-log truncation.
+    stream_payload_omitted: bool = False
     stream_parse_errors: int = 0
     attempts: int = 1               # upstream calls spent on this probe (>= 2 = retried)
     # Which egress route answered: "proxy" (environment proxy), "direct", or

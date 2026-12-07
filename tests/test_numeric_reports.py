@@ -384,3 +384,35 @@ def test_other_legacy_aggregate_is_not_reinterpreted_without_cache_reclassificat
     summary = public_run(run, [{"check_id": "misc", "status": "inconclusive"}])["summary"]
     assert summary["overall_status"] == "fail"
     assert summary["conclusion"] == "保留其他领域的历史结论。"
+
+
+@pytest.mark.parametrize("generated,complete,status,expected", [
+    (True, True, "pass", "已生成"),
+    (True, False, "inconclusive", "未完成"),
+    (False, False, "error", "未完成"),
+])
+def test_pelican_display_reports_generation_and_structure_without_quality_scores(
+    generated, complete, status, expected,
+):
+    result = public_result({
+        "check_id": "pelican", "status": status, "score": 100, "confidence": 1,
+        "metrics": {
+            "generated": generated, "output_bytes": 240 if generated else 0,
+            "finish_reason": "stop" if complete else "length", "stream_complete": complete,
+            "requires_scripts": True, "manual_visual_review": True,
+            "artifact": {"id": 5, "bytes": 240, "sha256": "abc", "available": generated},
+            "structure": {"html": generated, "svg": generated, "no_code_fences": True,
+                          "no_external_resources": True, "complete": complete},
+        },
+    })
+    display = result["display"]
+    assert display["title"] == "鹈鹕骑自行车"
+    assert display["label"] == "生成与结构检查"
+    assert display["value"] is None and display["unit"] == ""
+    assert display["value_text"] == expected
+    assert display["estimated"] is False
+    assert "人工查看" in display["detail"] or "不形成视觉质量结论" in display["detail"]
+    assert "隔离执行" in display["detail"]
+    assert "score" not in result and "confidence" not in result
+    assert not any(row.get("unit") in {"%", "/100", "分"} for row in display["rows"])
+    assert result["metrics"]["artifact"]["id"] == 5

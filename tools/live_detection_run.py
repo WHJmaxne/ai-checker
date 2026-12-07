@@ -2,9 +2,9 @@
 
     python tools/live_detection_run.py --target-key sk-... [--suite a,b,c]
 
-Uses instance #1 from discovery (with its linked config/DSN) so the billing
-check runs the credential-free PostgreSQL lane.  Prints each check's verdict,
-the findings, and the panel-side evidence (usage_logs / ops_error_logs).
+Uses instance #1 from discovery (with its linked config/DSN). Prints each
+check's verdict, the findings, and the adapter's read-only panel-side evidence
+(usage_logs / ops_error_logs); it does not run a billing reconciliation check.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def main() -> int:
     parser.add_argument("--target-key", required=True)
     parser.add_argument("--model", default="gpt-4o-mini")
     parser.add_argument("--tier", default="mid")
-    parser.add_argument("--suite", default="billing,consistency,token_audit")
+    parser.add_argument("--suite", default="injection,token_audit,cache")
     parser.add_argument("--max-requests", type=int, default=80)
     args = parser.parse_args()
 
@@ -50,18 +50,18 @@ def main() -> int:
 
     run_id = asyncio.run(engine.run_and_wait(
         target_id, suite, {"max_requests": args.max_requests}, None, timeout_s=900))
-    run = store.get_run(run_id)
-    summary = run.get("summary") or {}
-    if isinstance(summary, str):
-        summary = json.loads(summary)
+    from aichecker.engine.reporting import public_run
+    run = public_run(store.get_run(run_id), store.list_results(run_id))
+    summary = run["summary"]
     print(f"\nrun #{run_id} status={run['status']} "
-          f"overall={summary.get('overall_status')} score={summary.get('overall_score')} "
+          f"overall={summary.get('overall_status')} "
           f"requests={run['requests_used']}")
 
     print("\nchecks:")
-    for result in sorted(store.list_results(run_id), key=lambda r: r["check_id"]):
+    for result in sorted(summary["checks"], key=lambda r: r["check_id"]):
+        display = result.get("display") or {}
         print(f"  [{result['status']:12s}] {result['check_id']:20s} "
-              f"score={str(result['score']):6s} {(result['summary'] or '')[:100]}")
+              f"{display.get('value_text') or ''} {(result['summary'] or '')[:100]}")
         metrics = result.get("metrics") or {}
         for key in ("declared_multiplier", "multiplier_comparison",
                     "log_self_consistency", "pricing", "panel_logs"):

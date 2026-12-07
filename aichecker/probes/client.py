@@ -215,7 +215,7 @@ class ProbeClient:
             return None
         if req.stream:
             resp = await self._chat_stream(endpoint, headers, body, started,
-                                           client=self._direct_client)
+                                           client=self._direct_client, purpose=req.purpose)
         else:
             resp = await self._chat_once(endpoint, headers, body, started,
                                          client=self._direct_client)
@@ -354,7 +354,7 @@ class ProbeClient:
                     else self._client)
         if req.stream:
             return await self._chat_stream(endpoint, headers, body, started,
-                                           client=http)
+                                           client=http, purpose=req.purpose)
         return await self._chat_once(endpoint, headers, body, started, client=http)
 
     async def _chat_once(self, endpoint: str, headers: dict, body: dict,
@@ -412,9 +412,14 @@ class ProbeClient:
 
     async def _chat_stream(self, endpoint: str, headers: dict, body: dict,
                            started: float,
-                           client: httpx.AsyncClient | None = None) -> ProbeResponse:
+                           client: httpx.AsyncClient | None = None, *,
+                           purpose: str = "") -> ProbeResponse:
         http = client or self._client
         assert http is not None
+        # Some relays buffer the generated single-file HTML into one event.
+        # Only this generation probe needs more room than ordinary SSE probes.
+        event_bytes = (_PELICAN_STREAM_EVENT_BYTES if purpose == "pelican:generate"
+                       else _STREAM_EVENT_BYTES)
         resp = ProbeResponse(ok=True)
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -440,7 +445,9 @@ class ProbeClient:
                     return resp
                 resp.stream_done = False
                 resp.stream_complete = False
-                async for payload, size in _sse_payloads(r.aiter_lines(), resp):
+                async for payload, size in _sse_payloads(
+                    r.aiter_lines(), resp, max_event_bytes=event_bytes,
+                ):
                     buf_bytes += size
                     if payload is None:
                         continue
@@ -464,7 +471,7 @@ class ProbeClient:
                         if ttft is None and _chunk_has_text(obj):
                             ttft = int((time.perf_counter() - started) * 1000)
                         _accumulate_chunk(obj, text_parts, reasoning_parts, logprobs)
-                        maybe_usage = _chunk_usage(obj)
+                        maybe_usage = _chunk_usage(obj, previous=usage)
                         if maybe_usage is not None:
                             maybe_usage.raw = _stream_usage_evidence(maybe_usage.raw)
                             usage = maybe_usage
@@ -548,6 +555,7 @@ class ProbeClient:
                 "complete": resp.stream_complete,
                 "frames": resp.stream_frames,
                 "truncated": resp.stream_evidence_truncated,
+                "payload_omitted": resp.stream_payload_omitted,
                 "parse_errors": resp.stream_parse_errors,
             }} if req.stream else {})},
             "response_excerpt": (resp.text or resp.error or "")[:2000],
@@ -565,6 +573,8 @@ _STREAM_FRAME_LIMIT = 64
 _STREAM_PREFIX_FRAMES = 16
 _STREAM_FRAME_BYTES = 4096
 _STREAM_EVENT_BYTES = 256 * 1024
+# Includes JSON framing/escaping; saved artifact text is still capped at 1 MiB.
+_PELICAN_STREAM_EVENT_BYTES = 2 * 1024 * 1024
 _STREAM_EVENT_LINES = 1024
 _STREAM_USAGE_KEYS = frozenset({
     "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
@@ -578,13 +588,18 @@ _STREAM_USAGE_DETAILS = frozenset({
 })
 
 
-async def _sse_payloads(lines: AsyncIterator[str], resp: ProbeResponse
+async def _sse_payloads(lines: AsyncIterator[str], resp: ProbeResponse, *,
+                        max_event_bytes: int | None = None,
                         ) -> AsyncIterator[tuple[str | None, int]]:
     """Join SSE data lines at event boundaries, with bounded pending data.
 
     HTTPX owns line decoding (including CRLF). The limit applies after a line
     has been decoded, not to HTTPX's internal buffer for a single long line.
+    The ordinary 256 KiB limit is unchanged unless explicitly overridden;
+    even an override cannot exceed the bounded Pelican allowance.
     """
+    event_limit = (_STREAM_EVENT_BYTES if max_event_bytes is None
+                   else max(1, min(_PELICAN_STREAM_EVENT_BYTES, max_event_bytes)))
     parts: list[str] = []
     size = 0
     omitted = False
@@ -599,8 +614,9 @@ async def _sse_payloads(lines: AsyncIterator[str], resp: ProbeResponse
             if data.startswith(" "):
                 data = data[1:]
             size += len(data.encode("utf-8")) + 1
-            if size > _STREAM_EVENT_BYTES or len(parts) >= _STREAM_EVENT_LINES:
+            if size > event_limit or len(parts) >= _STREAM_EVENT_LINES:
                 resp.stream_evidence_truncated = True
+                resp.stream_payload_omitted = True
                 parts = []
                 omitted = True
             else:
@@ -831,25 +847,36 @@ def _accumulate_chunk(obj: dict[str, Any], text_parts: list[str],
             reasoning_parts.append(delta["thinking"])
 
 
-def _chunk_usage(obj: dict[str, Any]) -> Usage | None:
+def _chunk_usage(obj: dict[str, Any], previous: Usage | None = None) -> Usage | None:
+    # Anthropic message_delta counters are cumulative and usually contain only
+    # output_tokens. Handle these event types before generic top-level usage,
+    # retaining input/cache observations from message_start without summing
+    # repeated cumulative output counts.
+    etype = obj.get("type")
+    if etype in {"message_start", "message_delta"}:
+        source = obj.get("message") if etype == "message_start" else obj
+        update = source.get("usage") if isinstance(source, dict) else None
+        if not isinstance(update, dict):
+            return None
+        raw = {**(previous.raw if previous is not None else {}), **update}
+        prompt = token_count(raw.get("input_tokens"))
+        completion = token_count(raw.get("output_tokens"))
+        creation = token_count(raw.get("cache_creation_input_tokens"))
+        read = token_count(raw.get("cache_read_input_tokens"))
+        # Unlike OpenAI prompt_tokens, Anthropic input_tokens excludes cache.
+        # Sum observed counters for budget accounting; absent counters remain
+        # None rather than being fabricated as zero in the normalized usage.
+        total = None
+        if prompt is not None and completion is not None:
+            total = prompt + completion
+            total += sum(value for value in (creation, read) if value is not None)
+        return Usage(
+            prompt_tokens=prompt, completion_tokens=completion, total_tokens=total,
+            cached_tokens=read, cache_creation_tokens=creation, cache_read_tokens=read,
+            raw=raw,
+        )
     if isinstance(obj.get("usage"), dict):
         return _usage_from_openai(obj["usage"])
-    if obj.get("type") == "message_delta" and isinstance(obj.get("usage"), dict):
-        u = obj["usage"]
-        return Usage(
-            completion_tokens=u.get("output_tokens"),
-            cache_creation_tokens=u.get("cache_creation_input_tokens"),
-            cache_read_tokens=u.get("cache_read_input_tokens"),
-            raw=u,
-        )
-    if obj.get("type") == "message_start" and isinstance(obj.get("message"), dict):
-        u = obj["message"].get("usage")
-        if isinstance(u, dict):
-            return Usage(prompt_tokens=u.get("input_tokens"),
-                         completion_tokens=u.get("output_tokens"),
-                         cache_creation_tokens=u.get("cache_creation_input_tokens"),
-                         cache_read_tokens=u.get("cache_read_input_tokens"),
-                         raw=u)
     return None
 
 

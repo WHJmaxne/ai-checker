@@ -360,9 +360,34 @@ def _roman(value: int) -> str:
     return out
 
 
+PELICAN_HTML = """<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本地模拟：鹈鹕骑自行车</title><style>
+body{margin:0;background:#e9f4f1;display:grid;place-items:center;min-height:100vh}
+svg{width:min(100%,800px);height:auto}.wheel,.pedal{transform-box:fill-box;transform-origin:center;animation:spin 2s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style></head><body><svg viewBox="0 0 640 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="鹈鹕骑自行车本地模拟动画">
+<rect width="640" height="420" fill="#d8ede5"/><circle cx="530" cy="75" r="30" fill="#ffc56d"/>
+<path d="M0 340Q160 280 320 335T640 320V420H0Z" fill="#96bfaa"/>
+<g fill="none" stroke="#24474a" stroke-width="6"><g class="wheel"><circle cx="205" cy="310" r="65"/><path d="M205 245V375M140 310H270"/></g>
+<g class="wheel"><circle cx="430" cy="310" r="65"/><path d="M430 245V375M365 310H495"/></g>
+<path d="M205 310L270 230L320 310H205L390 215L430 310M320 310L270 230M255 226H294M390 215L378 192H413" stroke="#d27645"/>
+<g class="pedal"><circle cx="320" cy="310" r="18"/><path d="M294 310H346"/></g></g>
+<ellipse cx="315" cy="183" rx="66" ry="45" fill="#fff9e6"/>
+<path d="M283 177Q301 125 348 151Q373 170 350 184Q320 220 285 199Z" fill="#d8d6c5"/>
+<path d="M347 161Q328 95 354 76Q387 67 391 107L382 168Z" fill="#fff9e6"/>
+<path d="M384 95L480 116L386 131Z" fill="#edb44a"/><circle cx="373" cy="91" r="4" fill="#183c40"/>
+<path d="M296 220L305 263L338 293M334 222L354 256L315 316" fill="none" stroke="#d39045" stroke-width="9" stroke-linecap="round"/>
+<text x="24" y="32" fill="#24474a" font-size="16">仅本地模拟数据 · 不代表真实模型输出</text>
+</svg></body></html>"""
+
+
 # --------------------------------------------------------------------------
 def shape_answer(system: str, user: str, mode: str) -> str:
     """Produce the assistant text for a request."""
+    if "鹈鹕骑自行车" in user and "内联SVG" in user:
+        return PELICAN_HTML
     family = STATE["true_family"] if mode != "identity_mismatch" else "anthropic"
     org, model_name = STATE["family_markers"][family]
 
@@ -605,6 +630,28 @@ async def messages(request: Request):  # type: ignore[no-untyped-def]
         usage["input_tokens"] = prompt + STATE["hidden_prompt_tokens"]
     if mode == "cache_fake":
         usage["cache_read_input_tokens"] = max(256, int(prompt * 0.5))
+    if body.get("stream") and "鹈鹕骑自行车" in user:
+        frames = [
+            ("message_start", {"type": "message_start", "message": {
+                "id": "msg_pelican_mock", "type": "message", "role": "assistant",
+                "model": body.get("model") or "mock-model", "content": [],
+                "usage": {"input_tokens": prompt, "output_tokens": 0},
+            }}),
+            ("content_block_start", {"type": "content_block_start", "index": 0,
+                                     "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "text_delta", "text": text}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                               "usage": {"output_tokens": completion}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+
+        async def gen():  # type: ignore[no-untyped-def]
+            for event, frame in frames:
+                yield f"event: {event}\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
     return JSONResponse({
         "id": "msg_mock" + random.randint(1000, 9999).__str__(),
         "type": "message", "role": "assistant",
