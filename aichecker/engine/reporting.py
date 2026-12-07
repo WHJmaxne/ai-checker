@@ -7,6 +7,7 @@ from typing import Any
 
 from ..models import CheckStatus, RunStatus
 from ..probes.cache_metrics import cache_accounting
+from ..probes.usage import token_count
 
 _SCORE_FIELDS = {
     "score", "overall_score", "risk_grade", "grade", "rating",
@@ -612,6 +613,59 @@ def _result_display(raw: dict[str, Any], status: str, summary: str) -> dict[str,
             "status": status, "estimated": False, "rows": []}
 
 
+def _project_cache_metrics(metrics: Any, status: str) -> tuple[dict[str, Any], str]:
+    """Re-evaluate cached verdicts from retained rounds, never stored findings.
+
+    Rate coverage and anomaly evidence are separate: one comparable excess read
+    can establish a mismatch even when the six-round rate cannot be calculated.
+    Execution errors/skips retain their lifecycle state.
+    """
+    parsed = _parse_json(metrics)
+    current = dict(parsed) if isinstance(parsed, dict) else {}
+    accounting = cache_accounting(current)
+    rounds = current.get("rounds")
+    observed = [row for row in rounds if isinstance(row, dict)
+                and row.get("ok") is True and row.get("attempted", True) is not False] \
+        if isinstance(rounds, list) else []
+    reads = [(token_count(row.get("round")), token_count(row.get("cache_read_tokens")))
+             for row in observed]
+    writes = [token_count(row.get("round")) for row in observed
+              if (token_count(row.get("cache_creation_tokens")) or 0) > 0]
+    positive_reads = [turn for turn, value in reads
+                      if turn is not None and value is not None and value > 0]
+    comparable_turns = {row["round"] for row in accounting["rounds"]
+                        if row.get("abnormal_read_tokens") is not None}
+    broken_after_write = any(
+        turn in comparable_turns and value == 0 and write_turn is not None and turn > write_turn
+        for turn, value in reads for write_turn in writes
+    )
+    excess = [row for row in accounting["rounds"]
+              if (row.get("abnormal_read_tokens") or 0) > 0]
+    issue = None
+    if status in {"error", "skipped"}:
+        continuity = "unknown"
+    elif excess:
+        status = "fail"
+        continuity = "inconsistent"
+        issue = ("read_on_unseen_prefix" if excess[0]["round"] == 1
+                 else "read_exceeds_reusable_prefix")
+    elif broken_after_write:
+        status = "warn"
+        continuity = "partial" if positive_reads else "write_without_read"
+    elif not accounting["complete"]:
+        status = "inconclusive"
+        continuity = "partial" if accounting["valid_rounds"] else "unknown"
+    else:
+        status = "pass"
+        continuity = ("confirmed" if any(turn > 1 for turn in positive_reads)
+                      else "within_bounds" if positive_reads else "no_hit_observed")
+    current.update({
+        "cache_accounting": accounting, "continuity": continuity, "issue": issue,
+        "first_read_round": min(positive_reads) if positive_reads else None,
+    })
+    return current, status
+
+
 def _chanshui_display(check_id: str, raw: dict[str, Any],
                       metrics: dict[str, Any], status: str,
                       summary: str) -> dict[str, Any]:
@@ -638,12 +692,26 @@ def _chanshui_display(check_id: str, raw: dict[str, Any],
         valid = accounting["valid_rounds"]
         expected = accounting["expected_rounds"]
         if value is None:
-            placeholder = ("缓存字段缺失" if not accounting["reported_read_rounds"]
-                           else "数据不足，无法计算注入率")
-            detail = (f"有效 {valid}/{expected} 轮；缺少完整输入、缓存读取或可复用前缀基线，"
-                      "不把缺测、失败或重试后命中记为 0%。")
-            if status == "pass":
-                status = "inconclusive"
+            excess = accounting["abnormal_read_tokens"] or 0
+            if excess > 0:
+                placeholder = "整体注入率未知"
+                detail = (
+                    f"已核验轮次发现 {excess} 个超额缓存读取 token；有效 {valid}/{expected} 轮。"
+                    "整体缓存注入率未知：其余轮次缺少完整输入、缓存读取或可复用前缀基线。"
+                    "这是上报计量异常，不证明实际扣费或服务端缓存造假。"
+                )
+            elif status == "warn":
+                placeholder = "整体注入率未知"
+                detail = (
+                    "已报告写入后，至少一个后续轮次明确读取为零，缓存连续性存在差异。"
+                    f"有效 {valid}/{expected} 轮；整体缓存注入率未知，不把缺测计为 0%。"
+                )
+            else:
+                placeholder = ("缓存字段缺失" if not accounting["reported_read_rounds"]
+                               else "数据不足，无法计算注入率")
+                detail = (f"有效 {valid}/{expected} 轮；未形成可核验的超额读取证据。"
+                          "缺少完整输入、缓存读取或可复用前缀基线，"
+                          "不把缺测、失败或重试后命中记为 0%，也不据此判定无异常。")
         else:
             percent_text = value if isinstance(value, str) else f"{value:g}"
             detail = (
@@ -653,8 +721,8 @@ def _chanshui_display(check_id: str, raw: dict[str, Any],
                 "正常写入和后续复用不计为注入；0% 表示本次未观察到超额读取，"
                 "不是缓存命中率，也不证明实际扣费。"
             )
-            if (accounting["abnormal_read_tokens"] or 0) > 0 and status == "pass":
-                status = "fail"
+            if status == "warn":
+                detail += "但已报告写入后的部分轮次明确读取为零，缓存连续性存在差异。"
         read_total = accounting["reported_read_tokens"]
         write_total = accounting["reported_write_tokens"]
         first_read = metrics.get("first_read_round")
@@ -777,24 +845,26 @@ def public_result(result: Any) -> dict[str, Any]:
     raw = _model_dict(result)
     if not isinstance(raw, dict):
         return {"conclusion": "检查结果不可用。", "summary": "检查结果不可用。"}
+    status = _status_text(raw.get("status"))
+    stored_status = status
+    if raw.get("check_id") == "cache":
+        metrics, status = _project_cache_metrics(raw.get("metrics"), status)
+        raw = {**raw, "metrics": metrics, "status": status}
     clean = public_report(raw)
-    status = _enum_value(raw.get("status", CheckStatus.INCONCLUSIVE.value))
-    status = str(_enum_value(status))
+    if status != stored_status:
+        clean["stored_status"] = stored_status
     summary = raw.get("summary") or raw.get("conclusion") or ""
     if not isinstance(summary, str) or not summary.strip() or _SCORE_TEXT.search(summary):
         summary = _status_conclusion(status)
     summary = _secret(summary)
     display = _result_display(raw, status, summary)
     if raw.get("check_id") == "cache":
-        # Historical rows keep their original evidence on disk. The public
-        # result uses the same current calculation as the card, so an unknown
-        # or excess read cannot remain a green pass beside the new percentage.
-        if display["status"] != status:
-            clean["stored_status"] = status
-            status = display["status"]
+        # Recomputed metrics, verdict and wording agree without rewriting the
+        # historical result or treating missing rounds as zero injection.
         summary = display["detail"]
     if status == CheckStatus.WARN.value:
-        summary = _direct_warning_detail(raw, display, summary)
+        summary = (_direct_warning_copy(display["detail"]) if raw.get("check_id") == "cache"
+                   else _direct_warning_detail(raw, display, summary))
         display["detail"] = summary
         findings = clean.get("findings")
         if isinstance(findings, list):
@@ -808,6 +878,39 @@ def public_result(result: Any) -> dict[str, Any]:
     clean["summary"] = summary
     clean["conclusion"] = summary
     clean["display"] = public_report(display)
+    if raw.get("check_id") == "cache" and isinstance(clean.get("findings"), list):
+        clean["findings"] = [public_finding(finding, clean) for finding in clean["findings"]]
+    return clean
+
+
+def public_finding(finding: Any, cache_result: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep historical evidence, but label cache findings with the current verdict."""
+    raw = _model_dict(finding)
+    if not isinstance(raw, dict):
+        return {}
+    clean = public_report(raw)
+    if raw.get("check_id") != "cache" or not cache_result:
+        return clean
+    metrics = cache_result.get("metrics") or {}
+    accounting = metrics.get("cache_accounting") or {}
+    status = cache_result.get("status", "inconclusive")
+    detail = cache_result.get("summary") or "缓存计量证据不足。"
+    if (accounting.get("abnormal_read_tokens") or 0) > 0:
+        updates = {"severity": "high", "title": "缓存读取计量超出可复用前缀上界", "detail": detail}
+    elif status == "warn":
+        updates = {"severity": "medium", "title": "缓存写入后的读取连续性不稳定", "detail": detail}
+    else:
+        updates = {
+            "severity": "info", "title": "历史缓存判定已更正",
+            "detail": f"按当前规则重算，原发现不再构成已证实的缓存异常。{detail}原始证据仍保留。",
+        }
+    for key, value in updates.items():
+        if clean.get(key) != value:
+            clean.setdefault(f"stored_{key}", clean.get(key))
+            clean[key] = value
+    clean["current_assessment"] = public_report({
+        "status": status, "summary": detail, "cache_accounting": accounting,
+    })
     return clean
 
 
@@ -904,6 +1007,10 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         {**item["display"], "check_id": item.get("check_id")}
         for item in checks if isinstance(item.get("display"), dict)
     ]
+    cache_reclassified = any(
+        item.get("check_id") == "cache" and item.get("stored_status") is not None
+        and item["stored_status"] != item.get("status") for item in checks
+    )
 
     suite = _suite_ids(raw_run)
     # Cancelled sources have no verdict and do not count as missing coverage.
@@ -938,7 +1045,10 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         or not suite or bool(errors or missing) \
         or bool(skipped and run_status != RunStatus.PARTIAL.value)
     raw_overall = str(_enum_value(raw_summary.get("overall_status") or "inconclusive"))
-    if cancelled_checks and not incomplete and not run_error:
+    stored_overall = raw_overall
+    if (cancelled_checks or cache_reclassified) and not incomplete and not run_error:
+        # Only invalidate an old aggregate when a known projection changed its
+        # inputs. Other checks' historical verdicts remain authoritative.
         raw_overall = next((value for value in ("fail", "warn", "inconclusive")
                             if value in statuses), "pass")
     if incomplete:
@@ -965,7 +1075,8 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
                           "检测已完成；各项数值、差异与缺项见下方结果。")
         else:
             conclusion = (raw_summary.get("conclusion")
-                          if overall == raw_overall and not cancelled_checks else "")
+                          if overall == raw_overall and not cancelled_checks
+                          and not cache_reclassified else "")
             if not isinstance(conclusion, str) or not conclusion or _SCORE_TEXT.search(conclusion):
                 conclusion = {
                     "pass": "检测已完成，未发现已验证的未通过项。",
@@ -1002,6 +1113,8 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
         "upstream_health": raw_summary.get("upstream_health") or {},
         "cancelled_checks": cancelled_checks,
     }
+    if cache_reclassified and overall != stored_overall:
+        report_summary["stored_overall_status"] = stored_overall
     clean_run = public_report({key: value for key, value in raw_run.items()
                                if key not in {"summary", "results"}})
     if run_status != stored_status:
@@ -1011,4 +1124,4 @@ def public_run(run: Any, results: Any = None) -> dict[str, Any]:
     return clean_run
 
 
-__all__ = ["public_report", "public_result", "public_run"]
+__all__ = ["public_report", "public_result", "public_finding", "public_run"]

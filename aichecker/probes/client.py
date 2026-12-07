@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 import httpx
 
 from ..models import ProbeRequest, ProbeResponse, Protocol, TargetSpec, Usage
+from .usage import token_count
 
 Recorder = Callable[[dict[str, Any]], None]
 
@@ -752,6 +753,11 @@ def _usage_from_openai(u: dict[str, Any]) -> Usage:
     reasoning = completion_details.get("reasoning_tokens") if isinstance(completion_details, dict) else None
     cache_creation = u.get("cache_creation_input_tokens")
     cache_read = u.get("cache_read_input_tokens")
+    if cache_read is None and cached is None:
+        # DeepSeek reports cache reads at the top level. Preserve the existing
+        # OpenAI/Anthropic fields (including explicit zero) when aliases disagree.
+        # A miss is not a cache write, and absent/invalid hits stay unknown.
+        cache_read = token_count(u.get("prompt_cache_hit_tokens"))
     return Usage(
         prompt_tokens=u.get("prompt_tokens"),
         completion_tokens=u.get("completion_tokens"),

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .reporting import _enum_value, _model_dict, _secret
+from .reporting import _enum_value, _model_dict, _secret, public_result
 from .chanshui_scoring import section_points
 
 SECTION_WEIGHTS = {
@@ -303,6 +303,11 @@ def chanshui_report(
         check_id = str(raw.get("check_id") or "")
         if not check_id:
             continue
+        if check_id == "cache":
+            # Share historical re-evaluation with the score-free report. Old
+            # continuity flags and embedded accounting must not decide a new
+            # public verdict after the retained rounds have been corrected.
+            raw = public_result(raw)
         local_status = str(_enum_value(raw.get("status") or "inconclusive")).lower()
         metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
         status = _compatible_status(check_id, local_status, metrics)

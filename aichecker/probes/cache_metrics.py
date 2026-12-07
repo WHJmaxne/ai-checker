@@ -12,6 +12,7 @@ from .usage import full_input_tokens, token_count
 
 
 def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Project this check's append-only conversation, not unrelated requests."""
     raw = metrics.get("rounds")
     rounds = raw if isinstance(raw, list) else []
     protocol = metrics.get("protocol")
@@ -22,15 +23,16 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
         for index, row in enumerate(rounds, 1)))
     expected = expected if expected is not None else len(rounds)
     previous_input: int | None = None
-    previous_assistant: int | None = None
     previous_round: int | None = None
+    prior_prefixes: list[tuple[int, int | None, int]] = []
     unknown_prior = False
+    unbounded_prior = False
     samples: list[dict[str, Any]] = []
     read_total = write_total = input_total = abnormal_total = 0
     reads_known = writes_known = hit_rounds = valid = 0
     for index, row in enumerate(rounds, 1):
         if not isinstance(row, dict):
-            unknown_prior = True
+            unknown_prior = unbounded_prior = True
             continue
         turn = token_count(row.get("round")) or index
         read = token_count(row.get("cache_read_tokens"))
@@ -46,6 +48,8 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
         if not ok:
             sample["reason"] = "request_incomplete"
             unknown_prior = True
+            if row.get("attempted", True) is not False:
+                unbounded_prior = True
             previous_input = None
             previous_round = turn
             continue
@@ -70,17 +74,27 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
             # A failed wire attempt may already have populated cache. Without
             # its write evidence a later hit is not proof of injected reads.
             reason = "retry_or_prior_request_uncertain"
-        elif previous_input is not None and previous_round == turn - 1:
-            # Include only the assistant text actually retained in history.
-            # Legacy records lack that bound: reads within prior input remain
-            # comparable; a small increase could be legitimate output reuse.
-            if previous_assistant is not None:
-                upper = min(full, previous_input + previous_assistant)
-            elif read <= previous_input:
-                upper = min(full, previous_input)
+        elif not sequence_valid:
+            reason = "round_sequence_invalid"
+        elif previous_input is not None and previous_input > 0 and previous_round == turn - 1:
+            # This probe appends history: every earlier successful input remains
+            # a possible cached prefix. Counts can vary between upstream routes,
+            # so a lower latest count must not erase a larger observed prefix.
+            bound, source_turn = max(
+                (prompt + (assistant or 0), source)
+                for prompt, assistant, source in prior_prefixes
+            )
+            if read <= bound or (not unbounded_prior and all(
+                    assistant is not None for _, assistant, _ in prior_prefixes)):
+                upper = min(full, bound)
+                sample["reusable_source_round"] = source_turn
             elif read > full:
                 upper = full
+            elif unbounded_prior:
+                reason = "prior_input_bound_missing"
             else:
+                # Legacy rows may omit retained output; it can explain a hit
+                # beyond the known input, but never a read above current input.
                 reason = "retained_assistant_bound_missing"
         elif turn == 1:
             # Live probes record the short public prefix before the fresh nonce.
@@ -88,9 +102,15 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
             upper = token_count(row.get("cold_prefix_upper_tokens"))
             if upper is None:
                 reason = "cold_prefix_bound_missing"
+            else:
+                upper = min(full, upper)
         else:
             reason = "reusable_prefix_bound_missing"
 
+        if reason is not None and full and read is not None and read > full:
+            # An uncertain history can explain a hit, but cannot make cache
+            # reads exceed the current request's explicitly reported input.
+            upper, reason = full, None
         sample["reusable_upper_tokens"] = upper
         sample["reason"] = reason
         if reason is None and upper is not None and read is not None and full:
@@ -100,7 +120,12 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
             input_total += full
             valid += 1
         previous_input = full
-        previous_assistant = token_count(row.get("retained_assistant_upper_tokens"))
+        if full is not None and full > 0:
+            prior_prefixes.append((full, token_count(row.get("retained_assistant_upper_tokens")), turn))
+        if not full or retry:
+            # Later successful responses cannot recover an unreported earlier
+            # input count when the provider's accounting itself can fluctuate.
+            unbounded_prior = True
         previous_round = turn
         unknown_prior = False
 
@@ -108,7 +133,7 @@ def cache_accounting(metrics: dict[str, Any]) -> dict[str, Any]:
     complete = bool(sequence_valid and valid == expected)
     rate = 100 * abnormal_total / input_total if complete and input_total > 0 else None
     return {
-        "version": 2, "injection_percent": rate, "complete": complete,
+        "version": 3, "injection_percent": rate, "complete": complete,
         "valid_rounds": valid, "expected_rounds": expected, "missing_rounds": missing,
         "abnormal_read_tokens": abnormal_total if valid else None,
         "comparable_input_tokens": input_total if valid else None,

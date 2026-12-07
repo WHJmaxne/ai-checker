@@ -222,3 +222,182 @@ def test_live_check_and_projection_share_accounting(first_read, attempts, expect
     else:
         assert rate == expected_rate
     assert public_result(result)["display"]["value"] == (round(rate, 2) if rate is not None else None)
+
+
+def fluctuating_input_metrics():
+    """Run 2 counters only: no credentials, payloads, or provider response text."""
+    return {
+        "protocol": "openai_chat", "round_count": 6,
+        "rounds": [
+            {"round": turn, "attempted": True, "ok": True, "attempts": 1,
+             "prompt_tokens": full, "cache_read_tokens": 8097 if turn == 6 else None,
+             "cache_creation_tokens": None, "cold_prefix_upper_tokens": 64,
+             "retained_assistant_upper_tokens": 15}
+            for turn, full in enumerate([7129, 7180, 11570, 7283, 7334, 11816], 1)
+        ],
+    }
+
+
+def test_later_hit_can_reuse_an_older_larger_prefix_without_fabricating_missing_reads():
+    metrics = fluctuating_input_metrics()
+    original = deepcopy(metrics)
+    accounting = cache_accounting(metrics)
+
+    assert accounting["version"] == 3
+    assert accounting["valid_rounds"] == 1
+    assert accounting["injection_percent"] is None
+    assert accounting["abnormal_read_tokens"] == 0
+    assert accounting["rounds"][-1]["reusable_upper_tokens"] == 11585
+    assert accounting["rounds"][-1]["reusable_source_round"] == 3
+    assert [row["reason"] for row in accounting["rounds"][:5]] == ["cache_read_missing"] * 5
+    assert metrics == original
+
+
+def test_explicit_zero_reads_make_the_same_prefix_history_fully_comparable():
+    metrics = fluctuating_input_metrics()
+    for row in metrics["rounds"][:5]:
+        row["cache_read_tokens"] = 0
+    accounting = cache_accounting(metrics)
+
+    assert accounting["complete"]
+    assert accounting["valid_rounds"] == 6
+    assert accounting["injection_percent"] == 0
+    assert accounting["reported_read_tokens"] == 8097
+
+
+@pytest.mark.parametrize("last_input,last_read,expected_excess", [
+    (11816, 11600, 15),  # Exceeds every previously sent prefix, including its retained output.
+    (7000, 8097, 1097),  # An older larger input cannot justify more than the current full input.
+])
+def test_historical_prefix_bound_still_detects_real_excess(last_input, last_read, expected_excess):
+    metrics = fluctuating_input_metrics()
+    metrics["rounds"][-1].update(prompt_tokens=last_input, cache_read_tokens=last_read)
+    accounting = cache_accounting(metrics)
+
+    assert accounting["abnormal_read_tokens"] == expected_excess
+    assert accounting["valid_rounds"] == 1
+    assert accounting["injection_percent"] is None
+
+
+def test_unknown_retained_output_on_the_largest_prefix_is_not_treated_as_zero():
+    metrics = fluctuating_input_metrics()
+    metrics["rounds"][2].pop("retained_assistant_upper_tokens")
+    metrics["rounds"][-1]["cache_read_tokens"] = 11580
+    accounting = cache_accounting(metrics)
+
+    assert accounting["injection_percent"] is None
+    assert accounting["rounds"][-1]["reason"] == "retained_assistant_bound_missing"
+    assert accounting["rounds"][-1]["abnormal_read_tokens"] is None
+
+
+def test_zero_prior_input_and_invalid_sequence_do_not_establish_a_prefix_bound():
+    metrics = openai_metrics()
+    metrics["rounds"][0]["prompt_tokens"] = 0
+    assert cache_accounting(metrics)["rounds"][1]["reason"] == "reusable_prefix_bound_missing"
+    metrics = fluctuating_input_metrics()
+    metrics["rounds"][2]["round"] = 2
+    accounting = cache_accounting(metrics)
+    assert accounting["injection_percent"] is None
+    assert accounting["rounds"][-1]["reason"] == "round_sequence_invalid"
+    assert accounting["abnormal_read_tokens"] is None
+
+
+@pytest.mark.parametrize("last_read,expected_status,expected_excess", [
+    (8097, "inconclusive", 0),
+    (11600, "fail", 15),
+])
+def test_live_fluctuating_counts_distinguish_missing_evidence_from_real_excess(
+        last_read, expected_status, expected_excess):
+    import asyncio
+    from aichecker.checks.base import Budget, CheckContext
+    from aichecker.checks.cache import CacheCheck
+    from aichecker.config import Config
+    from aichecker.models import ProbeResponse, TargetSpec
+
+    class Client:
+        async def chat(self, request, recorder=None):
+            turn = request.tags["round"]
+            return ProbeResponse(
+                ok=True, text=f"noted-{turn}",
+                usage=Usage(prompt_tokens=[7129, 7180, 11570, 7283, 7334, 11816][turn - 1],
+                            cached_tokens=last_read if turn == 6 else None))
+
+    ctx = CheckContext(TargetSpec(model="deepseek-v4.1-flash-1017"), Client(),
+                       Config({"engine": {"retries": 0}}), store=None,
+                       budget=Budget(20, 200000))
+    result = asyncio.run(CacheCheck().run(ctx))
+
+    assert result.status.value == expected_status
+    assert result.metrics["cache_accounting"]["abnormal_read_tokens"] == expected_excess
+    assert result.metrics["cache_accounting"]["injection_percent"] is None
+    assert bool(result.findings) == bool(expected_excess)
+    if expected_excess:
+        assert "15 个超额缓存读取 token" in result.summary
+        assert "整体缓存注入率" in result.summary
+    else:
+        assert "证据不足" in result.summary
+
+
+@pytest.mark.parametrize("unknown", ["missing_input", "failed_request", "retry"])
+@pytest.mark.parametrize("read,expected_excess,expected_reason", [
+    (90, 0, None),
+    (150, None, "prior_input_bound_missing"),
+    (201, 1, None),
+])
+def test_uncertain_earlier_input_cannot_be_erased_by_a_later_success(
+        unknown, read, expected_excess, expected_reason):
+    rows = [
+        {"round": turn, "attempted": True, "ok": True, "attempts": 1,
+         "prompt_tokens": full, "cache_read_tokens": read if turn == 4 else 0,
+         "retained_assistant_upper_tokens": 0}
+        for turn, full in enumerate([100, 110, 120, 200], 1)
+    ]
+    if unknown == "missing_input":
+        rows[1]["prompt_tokens"] = None
+    elif unknown == "failed_request":
+        rows[1].update(ok=False, prompt_tokens=None, cache_read_tokens=None)
+    else:
+        rows[1]["attempts"] = 2
+    accounting = cache_accounting({"protocol": "openai_chat", "round_count": 4, "rounds": rows})
+
+    last = accounting["rounds"][-1]
+    assert last["abnormal_read_tokens"] == expected_excess
+    assert last["reason"] == expected_reason
+    if expected_reason:
+        assert accounting["injection_percent"] is None
+        assert accounting["abnormal_read_tokens"] == 0
+
+
+def test_retry_does_not_hide_reads_exceeding_the_current_full_input():
+    metrics = {"protocol": "openai_chat", "round_count": 1, "rounds": [
+        {"round": 1, "ok": True, "attempts": 2, "prompt_tokens": 100,
+         "cache_read_tokens": 101, "cold_prefix_upper_tokens": 64},
+    ]}
+    accounting = cache_accounting(metrics)
+    assert accounting["abnormal_read_tokens"] == 1
+    assert accounting["injection_percent"] == 1
+
+
+@pytest.mark.parametrize("protocol", [Protocol.OPENAI_CHAT, Protocol.ANTHROPIC_MESSAGES])
+def test_live_zero_full_inputs_do_not_prove_a_post_write_continuity_warning(protocol):
+    import asyncio
+    from aichecker.checks.base import Budget, CheckContext
+    from aichecker.checks.cache import CacheCheck
+    from aichecker.config import Config
+    from aichecker.models import ProbeResponse, TargetSpec
+
+    class Client:
+        async def chat(self, request, recorder=None):
+            first = request.tags["round"] == 1
+            return ProbeResponse(ok=True, text="noted", usage=Usage(
+                prompt_tokens=2000 if first else 0, cache_read_tokens=0,
+                cache_creation_tokens=1000 if first else 0))
+
+    context = CheckContext(TargetSpec(model="test", protocol=protocol), Client(),
+                           Config({"engine": {"retries": 0}}), store=None,
+                           budget=Budget(20, 200000))
+    result = asyncio.run(CacheCheck().run(context))
+    assert result.status.value == "inconclusive"
+    assert result.metrics["cache_accounting"]["valid_rounds"] == 1
+    assert not result.findings
+    assert public_result(result)["status"] == "inconclusive"

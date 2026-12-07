@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
+import pytest
+
 from aichecker.engine.reporting import public_result, public_run
 
 
@@ -212,3 +216,171 @@ def test_warn_reports_show_measured_results_without_review_prompts():
     assert "需复核" not in summary["conclusion"]
     assert "需要关注" not in summary["conclusion"]
     assert summary["cards"][0]["value"] == -25.0
+
+
+def _historical_cache(last_read=8097):
+    """Counter-only replay; the old aggregate deliberately contradicts v3."""
+    return {
+        "check_id": "cache", "status": "fail", "summary": "旧缓存异常 748 token",
+        "metrics": {
+            "protocol": "openai_chat", "round_count": 6,
+            "continuity": "inconsistent", "issue": "read_exceeds_reusable_prefix",
+            "cache_accounting": {"version": 2, "abnormal_read_tokens": 748},
+            "rounds": [
+                {"round": turn, "ok": True, "attempted": True, "attempts": 1,
+                 "prompt_tokens": prompt, "retained_assistant_upper_tokens": 15,
+                 "cache_read_tokens": last_read if turn == 6 else None,
+                 "cache_creation_tokens": None, "cold_prefix_upper_tokens": 64}
+                for turn, prompt in enumerate([7129, 7180, 11570, 7283, 7334, 11816], 1)
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize("stored_status", ["pass", "warn", "fail", "inconclusive"])
+def test_historical_cache_recomputes_status_and_metrics_without_mutation(stored_status):
+    raw = _historical_cache()
+    raw["status"] = stored_status
+    before = deepcopy(raw)
+    result = public_result(raw)
+
+    assert raw == before
+    assert result["status"] == result["display"]["status"] == "inconclusive"
+    assert result["display"]["value"] is None
+    assert result["display"]["placeholder"] == "数据不足，无法计算注入率"
+    assert "有效 1/6 轮" in result["summary"]
+    assert "748" not in result["summary"]
+    assert result["metrics"]["cache_accounting"]["abnormal_read_tokens"] == 0
+    assert result["metrics"]["cache_accounting"]["injection_percent"] is None
+    assert result["metrics"]["issue"] is None
+    assert result["metrics"]["continuity"] == "partial"
+    if stored_status != "inconclusive":
+        assert result["stored_status"] == stored_status
+    assert public_result(result) == result
+
+
+def test_partial_cache_with_confirmed_local_excess_keeps_failure_and_unknown_rate():
+    result = public_result(_historical_cache(last_read=12000))
+    assert result["status"] == result["display"]["status"] == "fail"
+    assert result["display"]["value"] is None
+    assert result["display"]["placeholder"] == "整体注入率未知"
+    accounting = result["metrics"]["cache_accounting"]
+    assert accounting["abnormal_read_tokens"] == 415
+    assert accounting["valid_rounds"] == 1 and accounting["complete"] is False
+    assert "415" in result["summary"] and "有效 1/6 轮" in result["summary"]
+    assert "整体缓存注入率未知" in result["summary"]
+    assert "不证明实际扣费" in result["summary"]
+    row = next(row for row in result["display"]["rows"] if row["label"] == "异常缓存读取")
+    assert row["value"] == 415 and row["unit"] == "token"
+
+
+def test_cache_without_any_read_evidence_never_keeps_a_legacy_failure_or_zero_rate():
+    result = public_result(_historical_cache(last_read=None))
+    assert result["status"] == "inconclusive"
+    assert result["display"]["value"] is None
+    assert result["display"]["placeholder"] == "缓存字段缺失"
+    accounting = result["metrics"]["cache_accounting"]
+    assert accounting["abnormal_read_tokens"] is None
+    assert accounting["valid_rounds"] == 0
+    assert "有效 0/6 轮" in result["summary"]
+
+
+def test_complete_normal_cache_replaces_legacy_failure_with_measured_zero():
+    raw = _historical_cache()
+    for row in raw["metrics"]["rounds"]:
+        row["cache_read_tokens"] = 0 if row["round"] == 1 else 7000
+    result = public_result(raw)
+    assert result["status"] == "pass"
+    assert result["stored_status"] == "fail"
+    assert result["display"]["value"] == 0
+    assert result["metrics"]["continuity"] == "confirmed"
+
+
+def test_complete_cache_keeps_explicit_post_write_zero_as_a_continuity_warning():
+    raw = _historical_cache()
+    for row in raw["metrics"]["rounds"]:
+        row["cache_read_tokens"] = 0
+    raw["metrics"]["rounds"][0]["cache_creation_tokens"] = 7000
+    raw["findings"] = [{"check_id": "cache", "severity": "high",
+                        "title": "旧超额读取结论", "detail": "旧数值异常"}]
+    result = public_result(raw)
+    assert result["status"] == "warn"
+    assert result["display"]["value"] == 0
+    assert result["metrics"]["continuity"] == "write_without_read"
+    assert "连续性存在差异" in result["summary"]
+    assert "旧超额读取结论" not in result["summary"]
+    assert result["findings"][0]["severity"] == "medium"
+    assert result["findings"][0]["stored_severity"] == "high"
+
+
+def test_partial_cache_with_explicit_post_write_zero_keeps_live_and_historical_warning():
+    import asyncio
+
+    from aichecker.checks.base import Budget, CheckContext
+    from aichecker.checks.cache import CacheCheck
+    from aichecker.config import Config
+    from aichecker.models import ProbeResponse, TargetSpec, Usage
+
+    historical = _historical_cache(last_read=0)
+    historical["status"] = "warn"
+    historical["metrics"]["rounds"][0]["cache_creation_tokens"] = 7000
+
+    class Client:
+        async def chat(self, request, recorder=None):
+            turn = request.tags["round"]
+            row = historical["metrics"]["rounds"][turn - 1]
+            return ProbeResponse(ok=True, text=f"noted-{turn}", usage=Usage(
+                prompt_tokens=row["prompt_tokens"],
+                cache_read_tokens=row["cache_read_tokens"],
+                cache_creation_tokens=row["cache_creation_tokens"],
+            ))
+
+    context = CheckContext(TargetSpec(model="gpt-4o-mini"), Client(),
+                           Config({"checks": {}}), store=None, budget=Budget(20, 200000))
+    live = asyncio.run(CacheCheck().run(context))
+    assert live.status.value == "warn"
+    for result in (public_result(historical), public_result(live)):
+        assert result["status"] == result["display"]["status"] == "warn"
+        assert result["display"]["value"] is None
+        assert result["metrics"]["cache_accounting"]["complete"] is False
+        assert "有效 1/6 轮" in result["summary"]
+        assert "明确读取为零" in result["summary"]
+        assert "整体缓存注入率未知" in result["summary"]
+
+
+@pytest.mark.parametrize("stored_status", ["error", "skipped"])
+def test_cache_reprojection_preserves_execution_failure(stored_status):
+    raw = _historical_cache()
+    raw["status"] = stored_status
+    assert public_result(raw)["status"] == stored_status
+
+
+@pytest.mark.parametrize("other_status,expected", [
+    ("pass", "inconclusive"), ("warn", "warn"), ("fail", "fail"),
+])
+def test_cache_reclassification_recomputes_only_affected_run_aggregate(other_status, expected):
+    cache = _historical_cache()
+    run = {"id": 90, "status": "done", "suite": ["cache", "misc"],
+           "summary": {"overall_status": "fail", "conclusion": "旧缓存发现异常。"}}
+    summary = public_run(run, [cache, {"check_id": "misc", "status": other_status}])["summary"]
+    assert summary["overall_status"] == expected
+    assert summary["checks"][0]["status"] == summary["cards"][0]["status"] == "inconclusive"
+    assert summary["conclusion"] != "旧缓存发现异常。"
+    assert summary["coverage"]["completed"] == 2
+
+
+def test_partial_confirmed_cache_anomaly_keeps_failed_run_aggregate():
+    run = {"id": 90, "status": "done", "suite": ["cache"],
+           "summary": {"overall_status": "pass", "conclusion": "旧通过。"}}
+    summary = public_run(run, [_historical_cache(last_read=12000)])["summary"]
+    assert summary["overall_status"] == "fail"
+    assert summary["cards"][0]["value"] is None
+    assert summary["cards"][0]["status"] == "fail"
+
+
+def test_other_legacy_aggregate_is_not_reinterpreted_without_cache_reclassification():
+    run = {"id": 90, "status": "done", "suite": ["misc"],
+           "summary": {"overall_status": "fail", "conclusion": "保留其他领域的历史结论。"}}
+    summary = public_run(run, [{"check_id": "misc", "status": "inconclusive"}])["summary"]
+    assert summary["overall_status"] == "fail"
+    assert summary["conclusion"] == "保留其他领域的历史结论。"

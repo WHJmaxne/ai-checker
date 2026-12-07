@@ -29,7 +29,7 @@ from ..config import Config, load_config
 from ..store import Store
 from ..engine.runner import Engine
 from ..engine.presets import DEFAULT_SUITE, get_presets
-from ..engine.reporting import public_run, public_result, public_report
+from ..engine.reporting import public_run, public_result, public_report, public_finding
 from ..engine.chanshui import chanshui_report
 from ..engine.scheduler import Scheduler
 from .pagination import requested as pagination_requested, resolve as resolve_page, slice_page, with_metadata
@@ -40,6 +40,23 @@ cfg: Config = load_config()
 store: Store = Store(cfg)
 engine: Engine = Engine(cfg, store)
 scheduler: Scheduler = Scheduler(cfg, store, engine)
+
+
+def _public_findings(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Annotate obsolete cache findings without deleting history or changing pages."""
+    cache_results: dict[int, dict[str, Any] | None] = {}
+    output = []
+    for row in rows:
+        run_id = row.get("run_id")
+        if row.get("check_id") == "cache" and isinstance(run_id, int):
+            if run_id not in cache_results:
+                raw = next((result for result in reversed(store.list_results(run_id))
+                            if result.get("check_id") == "cache"), None)
+                cache_results[run_id] = public_result(raw) if raw is not None else None
+            output.append(public_finding(row, cache_results[run_id]))
+        else:
+            output.append(public_finding(row))
+    return output
 
 
 def _audit(message: str) -> None:
@@ -1186,7 +1203,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "run not found")
         total = store.count_findings(run_id=run_id)
         paging = resolve_page(page, page_size, total)
-        payload = {"findings": public_report(store.list_findings(
+        payload = {"findings": _public_findings(store.list_findings(
             run_id=run_id, limit=paging.page_size, offset=paging.offset))}
         return with_metadata(payload, paging)
 
@@ -1202,7 +1219,7 @@ def create_app() -> FastAPI:
         findings_total = store.count_findings(run_id=run_id)
         probes_total = store.count_probe_records(run_id)
         if include_records:
-            findings = public_report(store.list_findings(run_id=run_id, limit=1000))
+            findings = _public_findings(store.list_findings(run_id=run_id, limit=1000))
             probes = public_report(store.list_probe_records(run_id, limit=2000))
         else:
             findings = []
@@ -1257,7 +1274,7 @@ def create_app() -> FastAPI:
             "tool": f"aichecker {__version__}",
             "run": report,
             "results": report["summary"]["checks"],
-            "findings": public_report(store.list_findings(run_id=run_id, limit=None)),
+            "findings": _public_findings(store.list_findings(run_id=run_id, limit=None)),
             "probes": public_report(store.list_probe_records(run_id, limit=None)),
         }
         return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
@@ -1268,14 +1285,17 @@ def create_app() -> FastAPI:
                             run_id: int | None = None,
                             page: int | None = Query(None, ge=1),
                             page_size: int | None = Query(None, ge=1, le=100)) -> dict[str, Any]:
+        # Severity selects the stored historical rows, before current cache
+        # annotation. Keep that audit filter and its pagination explicit.
+        filter_info = {"severity_filter_basis": "stored_severity"} if severity else {}
         if not pagination_requested(page, page_size):
-            return {"findings": public_report(store.list_findings(
-                run_id=run_id, limit=limit, severity=severity))}
+            return {"findings": _public_findings(store.list_findings(
+                run_id=run_id, limit=limit, severity=severity)), **filter_info}
         total = store.count_findings(run_id=run_id, severity=severity)
         paging = resolve_page(page, page_size, total)
-        payload = {"findings": public_report(store.list_findings(
+        payload = {"findings": _public_findings(store.list_findings(
             run_id=run_id, limit=paging.page_size, offset=paging.offset,
-            severity=severity))}
+            severity=severity)), **filter_info}
         return with_metadata(payload, paging)
 
     # --------------------------------------------------------- profiles

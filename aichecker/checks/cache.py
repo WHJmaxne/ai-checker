@@ -154,11 +154,13 @@ class CacheCheck(Check):
             issue = ("read_on_unseen_prefix" if excess[0]["round"] == 1
                      else "read_exceeds_reusable_prefix")
 
+        comparable_rounds = {row["round"] for row in accounting["rounds"]
+                             if row.get("abnormal_read_tokens") is not None}
         broken_after_write = []
         for write_turn, _write_value in positive_writes:
             broken_after_write.extend(
                 row["round"] for row in rounds if row.get("round", 0) > write_turn
-                and row.get("attempted", True) and row.get("cache_read_tokens") == 0
+                and row["round"] in comparable_rounds and row.get("cache_read_tokens") == 0
             )
         if issue:
             continuity = "inconsistent"
@@ -192,7 +194,7 @@ class CacheCheck(Check):
         elif positive_writes:
             later_read_values = [row.get("cache_read_tokens") for row in rounds
                                  if row.get("round", 0) > positive_writes[0][0]
-                                 and row.get("attempted", True)]
+                                 and row["round"] in comparable_rounds]
             if 0 in later_read_values:
                 continuity = "write_without_read"
                 status = CheckStatus.WARN
@@ -222,7 +224,7 @@ class CacheCheck(Check):
         if not issue:
             if not accounting["complete"]:
                 if status == CheckStatus.PASS:
-                    status = CheckStatus.WARN
+                    status = CheckStatus.INCONCLUSIVE
                 continuity = "partial" if accounting["valid_rounds"] else "unknown"
             elif not positive_writes and not positive_reads:
                 continuity = "no_hit_observed"
@@ -255,7 +257,13 @@ class CacheCheck(Check):
             "first_read_round": (min(turn for turn, _value in positive_reads)
                                  if positive_reads else None),
         }
-        if not known_fields:
+        if issue:
+            summary = (f"可核验轮次发现 {accounting['abnormal_read_tokens']} 个超额缓存读取 token；"
+                       "上报读取量超出已发送前缀的保守上界。")
+            if not accounting["complete"]:
+                summary += (f"有效 {accounting['valid_rounds']}/{_ROUNDS} 轮，"
+                            "整体缓存注入率仍因证据不足而无法计算。")
+        elif not known_fields:
             reason = ctx.no_evidence_reason(mark)
             if reason:
                 metrics["probe_failures"] = reason

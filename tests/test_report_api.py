@@ -175,3 +175,96 @@ async def test_scheduler_stop_handles_cancellation(api):
     scheduler.start()
     await scheduler.stop()
     assert scheduler._task is None
+
+
+@pytest.mark.parametrize("last_read,expected_status,valid,excess", [
+    (8097, "inconclusive", 1, 0),
+    (None, "inconclusive", 0, None),
+    (12000, "fail", 1, 415),
+])
+def test_cache_history_is_reprojected_consistently_without_rewriting_database(
+        api, last_read, expected_status, valid, excess):
+    client, store, _, _ = api
+    tid = target(store)
+    metrics = {
+        "protocol": "openai_chat", "round_count": 6,
+        "continuity": "inconsistent", "issue": "read_exceeds_reusable_prefix",
+        "cache_accounting": {"version": 2, "abnormal_read_tokens": 748},
+        "rounds": [
+            {"round": turn, "ok": True, "attempted": True, "attempts": 1,
+             "prompt_tokens": prompt, "retained_assistant_upper_tokens": 15,
+             "cold_prefix_upper_tokens": 64,
+             "cache_read_tokens": last_read if turn == 6 else None,
+             "cache_creation_tokens": None}
+            for turn, prompt in enumerate([7129, 7180, 11570, 7283, 7334, 11816], 1)
+        ],
+    }
+    legacy = {"check_id": "cache", "title": "缓存注入检测", "status": "fail",
+              "summary": "旧缓存异常 748 token", "metrics": metrics}
+    rid = store.create_run(tid, ["cache"], {})
+    store.add_result(rid, "cache", legacy["title"], "fail", None, 0.5,
+                     legacy["summary"], metrics, 1)
+    store.update_run(rid, status="done", summary={
+        "overall_status": "fail", "conclusion": "旧缓存发现异常。", "checks": [legacy],
+    })
+    store.add_finding(rid, tid, None, "cache", "high", "token",
+                      "缓存读取计量超出可复用前缀上界", "旧缓存异常 748 token",
+                      {"cache_accounting": {"version": 2, "abnormal_read_tokens": 748}})
+    before = deepcopy((store.get_run(rid), store.list_results(rid),
+                       store.list_findings(run_id=rid)))
+
+    listing = client.get("/api/runs?page=1&page_size=10").json()["runs"][0]
+    detail = client.get(f"/api/runs/{rid}").json()
+    export = client.get(f"/api/runs/{rid}/export").json()
+    for run in (listing, detail["run"], export["run"]):
+        summary = run["summary"]
+        assert summary["overall_status"] == expected_status
+        assert summary["cards"][0]["status"] == expected_status
+        assert summary["cards"][0]["value"] is None
+        assert summary["checks"][0]["metrics"]["cache_accounting"]["abnormal_read_tokens"] == excess
+        if expected_status == "inconclusive":
+            assert summary["conclusion"] != "旧缓存发现异常。"
+    for result in (detail["results"][0], export["results"][0]):
+        assert result["status"] == result["display"]["status"] == expected_status
+        assert result["metrics"]["cache_accounting"]["valid_rounds"] == valid
+        assert "748" not in result["summary"]
+
+    compatible = client.get(f"/api/runs/{rid}/chanshui").json()["report"]["verdict"]
+    cache = compatible["cache"]
+    assert cache["status"] == ("mismatch" if expected_status == "fail" else "unknown")
+    assert cache["cache_accounting"]["abnormal_read_tokens"] == excess
+    assert cache["cache_accounting"]["injection_percent"] is None
+    assert "748" not in cache["reason"]
+    cache_signal = next(row for row in compatible["integrity"]["signals"] if row["key"] == "cache")
+    assert cache_signal["known"] is (expected_status == "fail")
+    cache_points = next(row for row in compatible["total"]["parts"] if row["key"] == "cache")
+    assert cache_points["known"] is (expected_status == "fail")
+
+    findings_responses = [detail["findings"], export["findings"]]
+    for path in (f"/api/runs/{rid}/findings?page=1&page_size=10",
+                 "/api/findings", "/api/findings?page=1&page_size=10",
+                 "/api/findings?severity=high&page=1&page_size=10"):
+        response = client.get(path)
+        assert response.status_code == 200
+        payload = response.json()
+        findings_responses.append(payload["findings"])
+        if "severity=" in path:
+            assert payload["severity_filter_basis"] == "stored_severity"
+        if "page=" in path:
+            assert payload["total"] == 1  # Historical rows are annotated, not deleted.
+    for findings in findings_responses:
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding["current_assessment"]["status"] == expected_status
+        assert finding["evidence"]["cache_accounting"]["abnormal_read_tokens"] == 748
+        assert "748" not in finding["detail"]
+        if expected_status == "inconclusive":
+            assert finding["severity"] == "info"
+            assert finding["stored_severity"] == "high"
+            assert finding["title"] == "历史缓存判定已更正"
+        else:
+            assert finding["severity"] == "high"
+            assert "415" in finding["detail"] and "整体缓存注入率未知" in finding["detail"]
+
+    assert (store.get_run(rid), store.list_results(rid),
+            store.list_findings(run_id=rid)) == before
