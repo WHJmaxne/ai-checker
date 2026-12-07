@@ -172,12 +172,38 @@ function requestHeaders(extra = {}) {
   return headers;
 }
 
+// 反代可能把服务挂在子路径下（如 /checker/），而下面所有接口路径都是根绝对路径。
+// 从脚本自身的 URL 推导部署前缀：根路径部署得到空串，与改造前行为完全一致。
+//
+// 同时把请求拼成绝对 URL（origin 来自脚本 URL）：URL 规范里 origin 不含 userinfo，
+// 所以即使有人用 https://用户:密码@域名/checker/ 这种带凭据的地址打开页面，fetch
+// 也不会因为"请求 URL 含凭据"被浏览器直接拒绝（相对路径解析会带上凭据）。
+let apiBasePath = null;
+function apiUrl(path) {
+  if (apiBasePath === null) {
+    apiBasePath = '';
+    let origin = '';
+    try {
+      const src = typeof document !== 'undefined' && document.currentScript && document.currentScript.src;
+      if (src) {
+        const url = new URL(src, location.href);
+        apiBasePath = String(url.pathname).replace(/\/static\/app\.js$/, '');
+        origin = url.origin;
+      } else if (typeof location !== 'undefined' && typeof location.pathname === 'string') {
+        apiBasePath = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+      }
+    } catch (e) { apiBasePath = ''; origin = ''; }
+    apiBasePath = origin + apiBasePath;
+  }
+  return apiBasePath + path;
+}
+
 let pendingApiCalls = 0;
 async function api(path, opts = {}) {
   pendingApiCalls++;
   try {
     const { headers: extraHeaders = {}, ...requestOpts } = opts;
-    const res = await fetch(path, {
+    const res = await fetch(apiUrl(path), {
       ...requestOpts,
       credentials: 'same-origin',
       headers: requestHeaders(extraHeaders),
@@ -1475,7 +1501,7 @@ function conclusionDescription(summary) {
 
 async function downloadRunExport(id) {
   try {
-    const response = await fetch(`/api/runs/${encodeURIComponent(id)}/export`, {
+    const response = await fetch(apiUrl(`/api/runs/${encodeURIComponent(id)}/export`), {
       method: 'GET', credentials: 'same-origin', headers: requestHeaders(),
     });
     if (!response.ok) {
@@ -1812,7 +1838,7 @@ function bindArtifactControls(root, runId, routeToken) {
     };
     action('[data-artifact-download]', async () => {
       status.textContent = '正在下载原始 HTML…';
-      const response = await fetch(artifactPath(runId, artifactId) + '/download', {
+      const response = await fetch(apiUrl(artifactPath(runId, artifactId) + '/download'), {
         method: 'GET', credentials: 'same-origin', headers: requestHeaders(),
       });
       if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);

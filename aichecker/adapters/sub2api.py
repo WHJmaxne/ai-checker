@@ -490,6 +490,9 @@ def _pg_select(dsn: str, table: str, wanted: dict[str, str],
                where: str = "") -> tuple[list[dict[str, Any]], set[str]]:
     """SELECT only the columns that exist, aliased to our output names.
 
+    ``limit=0`` means "no LIMIT clause" — account tables on real panels are far
+    larger than one page (a 14k-account panel keeps its few apikey rows outside
+    the newest 500), so callers that filter in Python must ask for everything.
     Returns (rows, available_columns); rows is [] when nothing is selectable.
     """
     available = _table_columns(dsn, table)
@@ -504,7 +507,8 @@ def _pg_select(dsn: str, table: str, wanted: dict[str, str],
         sql += " WHERE " + where
     if order_by and order_by in available:
         sql += ' ORDER BY "' + order_by + '" DESC'
-    sql += " LIMIT " + str(int(limit))
+    if limit and limit > 0:
+        sql += " LIMIT " + str(int(limit))
     return _pg_query(dsn, sql) or [], available
 
 
@@ -535,7 +539,9 @@ def _pg_accounts(dsn: str) -> list[dict[str, Any]]:
         "models": "models", "group_id": "group_id", "priority": "priority",
         "concurrency": "concurrency", "created_at": "created_at",
     }
-    rows, available = _pg_select(dsn, "accounts", wanted, limit=500, order_by="id")
+    # limit=0：账号表按 id 倒序只有前 500 条会被翻到，真实面板里 apikey 往往更早创建，
+    # 会被 OAuth 账号挤出首页 —— 类型过滤在调用方做，这里必须取全量。
+    rows, available = _pg_select(dsn, "accounts", wanted, limit=0, order_by="id")
     if not rows:
         return []
     groups = _pg_account_group_names(dsn)
@@ -732,7 +738,8 @@ def _pg_accounts_raw(dsn: str) -> list[dict[str, Any]]:
         "extra": "extra", "credentials": "credentials",
         "priority": "priority", "concurrency": "concurrency",
     }
-    rows, _ = _pg_select(dsn, "accounts", wanted, limit=500, order_by="id")
+    # limit=0：同上，账号类型过滤由调用方完成，取全量而不是前 500 条。
+    rows, _ = _pg_select(dsn, "accounts", wanted, limit=0, order_by="id")
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)

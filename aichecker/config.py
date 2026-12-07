@@ -25,6 +25,10 @@ DEFAULTS: dict[str, Any] = {
         "port": 8787,
         # Optional bearer token required for /api/* when set (protects the panel).
         "api_token": "",
+        # URL prefix when the app sits behind a reverse proxy (e.g. "/checker").
+        # Empty for a root deployment. The proxy must strip the prefix; this
+        # value is only used to build links the browser is expected to follow.
+        "base_path": "",
     },
     "storage": {
         # SQLite file for runs / findings / results.
@@ -163,6 +167,7 @@ _ENV_MAP = {
     "AICHECKER_HOST": ("server", "host"),
     "AICHECKER_PORT": ("server", "port"),
     "AICHECKER_API_TOKEN": ("server", "api_token"),
+    "AICHECKER_BASE_PATH": ("server", "base_path"),
     "AICHECKER_DB": ("storage", "db_path"),
     "AICHECKER_MAX_CONCURRENCY": ("engine", "max_concurrency"),
     "AICHECKER_JUDGE_BASE_URL": ("judge", "base_url"),
@@ -226,6 +231,19 @@ class Config:
         raw = self.get("storage", "db_path", default="data/aichecker.db")
         p = pathlib.Path(raw)
         return p if p.is_absolute() else PROJECT_ROOT / p
+
+    @property
+    def base_path(self) -> str:
+        """Normalised URL prefix for sub-path deployments.
+
+        Returns "" for a root deployment, otherwise "/<segment>..." with no
+        leading/trailing duplication (``checker``, ``/checker`` and
+        ``/checker/`` all normalise to ``/checker``).
+        """
+        raw = str(self.get("server", "base_path", default="") or "").strip()
+        if not raw or raw == "/":
+            return ""
+        return "/" + raw.strip("/")
 
     @property
     def evidence_dir(self) -> pathlib.Path:

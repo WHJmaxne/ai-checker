@@ -145,7 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
         host = args.host or cfg.get("server", "host", default="127.0.0.1")
         port = args.port or int(cfg.get("server", "port", default=8787))
-        uvicorn.run("aichecker.web.app:app", host=host, port=port)
+        uvicorn.run("aichecker.web.app:app", host=host, port=port,
+                    root_path=cfg.base_path)
         return 0
 
     if args.cmd == "upstreams":

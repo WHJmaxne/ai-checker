@@ -23,6 +23,10 @@ __pycache__
 .pytest_cache
 .venv
 venv
+build
+*.egg-info
+docs
+tests
 docs-local
 node_modules
 tests/__pycache__

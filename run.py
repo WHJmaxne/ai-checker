@@ -43,8 +43,11 @@ def main() -> None:
                   f"(conf {inst.get('confidence')})")
 
     import uvicorn
-    print(f"aichecker UI: http://{host}:{port}")
-    uvicorn.run("aichecker.web.app:app", host=host, port=port, reload=args.reload)
+    print(f"aichecker UI: http://{host}:{port}{cfg.base_path}")
+    # root_path 由服务器层传入（FastAPI 的构造器参数已弃用）：反代剥掉前缀后，
+    # 应用自己看到的仍是 /api/...，但生成的链接会带上部署前缀。
+    uvicorn.run("aichecker.web.app:app", host=host, port=port,
+                reload=args.reload, root_path=cfg.base_path)
 
 
 if __name__ == "__main__":
